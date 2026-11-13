@@ -22,3 +22,7 @@
 ## 7. Plan de Pruebas
 - Validación de formularios con datos vacíos o inválidos.
 - Verificación de flujo de navegación entre pantallas.
+
+## 9. Casos de Uso Principales
+- Flujo de inicio de sesión y validación de credenciales.
+- Gestión de registros y consulta de reportes.
