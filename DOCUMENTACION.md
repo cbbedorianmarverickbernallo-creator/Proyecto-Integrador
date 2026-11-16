@@ -6,3 +6,7 @@
 ## 3. Requerimientos No Funcionales
 - Seguridad básica en contraseñas y sesiones.
 - Interfaz responsiva y tiempos de carga estables.
+
+## 4. Arquitectura Propuesta
+- Separación por capas: Vista, Lógica y Datos.
+- Conexión centralizada a la base de datos.
