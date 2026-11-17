@@ -10,3 +10,7 @@
 ## 4. Arquitectura Propuesta
 - Separación por capas: Vista, Lógica y Datos.
 - Conexión centralizada a la base de datos.
+
+## 5. Modelo de Datos
+- Entidades principales y llaves foráneas definidas.
+- Normalización aplicada hasta 3FN.
