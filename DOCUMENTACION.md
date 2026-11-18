@@ -14,3 +14,7 @@
 ## 5. Modelo de Datos
 - Entidades principales y llaves foráneas definidas.
 - Normalización aplicada hasta 3FN.
+
+## 6. Roles y Permisos
+- Administrador: acceso total a reportes y configuración.
+- Usuario estándar: operaciones diarias y consultas.
