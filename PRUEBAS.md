@@ -7,3 +7,7 @@
 ## 2. Pruebas de Conexión
 - Validación de cadena de conexión con la base de datos.
 - Comprobación de lectura y escritura básica.
+
+## 3. Pruebas de Autenticación
+- Validación con credenciales correctas e incorrectas.
+- Control de campos vacíos en inicio de sesión.
