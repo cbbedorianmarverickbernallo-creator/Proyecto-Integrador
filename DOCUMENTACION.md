@@ -26,3 +26,7 @@
 ## 9. Casos de Uso Principales
 - Flujo de inicio de sesión y validación de credenciales.
 - Gestión de registros y consulta de reportes.
+
+## 10. Consideraciones de Despliegue
+- Requisitos mínimos del entorno de ejecución.
+- Verificación de cadenas de conexión antes de pruebas.
