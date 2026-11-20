@@ -18,3 +18,7 @@
 ## 6. Roles y Permisos
 - Administrador: acceso total a reportes y configuración.
 - Usuario estándar: operaciones diarias y consultas.
+
+## 7. Plan de Pruebas
+- Validación de formularios con datos vacíos o inválidos.
+- Verificación de flujo de navegación entre pantallas.
