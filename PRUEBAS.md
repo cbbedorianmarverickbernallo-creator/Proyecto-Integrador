@@ -11,3 +11,7 @@
 ## 3. Pruebas de Autenticación
 - Validación con credenciales correctas e incorrectas.
 - Control de campos vacíos en inicio de sesión.
+
+## 4. Pruebas de Registro (CRUD)
+- Inserción de nuevos registros con datos válidos.
+- Verificación de persistencia tras reiniciar la app.
