@@ -35,3 +35,4 @@
 - Mejora en mensajes de alerta
 - Validación de cierre de sesión
 - Verificación de compilación final
+- Análisis de requerimientos funcionales
