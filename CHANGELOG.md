@@ -8,3 +8,4 @@
 - Manejo de excepciones
 - Ajustes de interfaz
 - Pruebas funcionales
+## Registro de avances
