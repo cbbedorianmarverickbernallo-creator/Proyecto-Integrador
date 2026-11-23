@@ -15,3 +15,7 @@
 ## 4. Pruebas de Registro (CRUD)
 - Inserción de nuevos registros con datos válidos.
 - Verificación de persistencia tras reiniciar la app.
+
+## 5. Pruebas de Edición y Eliminación
+- Actualización de registros existentes sin pérdida de datos.
+- Confirmación antes de eliminar elementos.
