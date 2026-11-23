@@ -19,3 +19,4 @@
 - Manejo de excepciones
 - Ajustes de interfaz
 - Revisión final del sistema
+- Configuración inicial del repositorio
