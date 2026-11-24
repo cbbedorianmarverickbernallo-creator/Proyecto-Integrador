@@ -9,3 +9,4 @@
 - Ajustes de interfaz
 - Pruebas funcionales
 ## Registro de avances
+- Definición de clases base
