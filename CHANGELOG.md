@@ -30,3 +30,4 @@
 - Ajuste en consultas de búsqueda
 - Mejora en mensajes de alerta
 - Validación de cierre de sesión
+- Revisión de permisos y roles
