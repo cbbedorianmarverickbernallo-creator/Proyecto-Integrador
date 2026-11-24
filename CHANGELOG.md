@@ -1,0 +1,1 @@
+- Definición de clases base
