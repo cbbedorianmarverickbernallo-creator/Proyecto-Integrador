@@ -20,3 +20,4 @@
 - Ajustes de interfaz
 - Revisión final del sistema
 - Configuración inicial del repositorio
+- Definición de entidades y modelos
