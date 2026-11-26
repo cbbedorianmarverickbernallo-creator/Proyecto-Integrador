@@ -19,3 +19,7 @@
 ## 5. Pruebas de Edición y Eliminación
 - Actualización de registros existentes sin pérdida de datos.
 - Confirmación antes de eliminar elementos.
+
+## 6. Pruebas de Validación de Formularios
+- Prueba de límites de caracteres y formatos numéricos.
+- Revisión de mensajes de error claros para el usuario.
