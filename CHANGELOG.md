@@ -1,1 +1,2 @@
 - Definición de clases base
+- Configuración de conexión y entorno
