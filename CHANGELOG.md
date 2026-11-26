@@ -37,3 +37,4 @@
 - Verificación de compilación final
 - Análisis de requerimientos funcionales
 - Diseño de esquema relacional y tablas
+- Creación de scripts de carga inicial
