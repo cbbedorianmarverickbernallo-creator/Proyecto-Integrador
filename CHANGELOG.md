@@ -1,3 +1,4 @@
 - Definición de clases base
 - Configuración de conexión y entorno
 - Módulos de registro y gestión
+- Corrección de dependencias
