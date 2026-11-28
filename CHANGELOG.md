@@ -27,3 +27,4 @@
 - Limpieza de código redundante
 - Pruebas de integración
 - Documentación final de módulos
+- Ajuste en consultas de búsqueda
