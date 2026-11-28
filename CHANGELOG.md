@@ -38,3 +38,4 @@
 - Análisis de requerimientos funcionales
 - Diseño de esquema relacional y tablas
 - Creación de scripts de carga inicial
+- Ajustes en módulo de reportes y exportación
