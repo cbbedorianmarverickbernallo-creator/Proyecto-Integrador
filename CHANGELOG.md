@@ -22,3 +22,4 @@
 - Configuración inicial del repositorio
 - Definición de entidades y modelos
 - Integración de lógica de negocio
+- Revisión de enlaces entre formularios
