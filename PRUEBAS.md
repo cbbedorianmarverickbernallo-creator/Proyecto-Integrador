@@ -23,3 +23,7 @@
 ## 6. Pruebas de Validación de Formularios
 - Prueba de límites de caracteres y formatos numéricos.
 - Revisión de mensajes de error claros para el usuario.
+
+## 7. Pruebas de Navegación
+- Recorrido completo entre menús y vistas secundarias.
+- Verificación de botones de retorno y cierre de ventanas.
