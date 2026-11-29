@@ -13,3 +13,4 @@
 - Configuración de conexión y entorno
 - Módulos de registro y gestión
 - Corrección de dependencias
+- Desarrollo de vistas principales
