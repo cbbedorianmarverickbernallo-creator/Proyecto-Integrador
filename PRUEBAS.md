@@ -27,3 +27,7 @@
 ## 7. Pruebas de Navegación
 - Recorrido completo entre menús y vistas secundarias.
 - Verificación de botones de retorno y cierre de ventanas.
+
+## 8. Pruebas de Filtros y Búsqueda
+- Búsqueda por nombre, código y rango de fechas.
+- Manejo de resultados vacíos sin bloqueos.
