@@ -40,3 +40,4 @@
 - Creación de scripts de carga inicial
 - Ajustes en módulo de reportes y exportación
 - Corrección de formatos de fecha y moneda
+- Revisión de controles de interfaz y botones
