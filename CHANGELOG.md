@@ -28,3 +28,4 @@
 - Pruebas de integración
 - Documentación final de módulos
 - Ajuste en consultas de búsqueda
+- Mejora en mensajes de alerta
