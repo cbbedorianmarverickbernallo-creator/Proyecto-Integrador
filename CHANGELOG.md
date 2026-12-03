@@ -4,3 +4,4 @@
 - Corrección de dependencias
 - Desarrollo de vistas principales
 - Validaciones en formularios
+- Optimización de consultas
