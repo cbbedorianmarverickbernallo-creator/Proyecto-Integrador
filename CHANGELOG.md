@@ -24,3 +24,4 @@
 - Integración de lógica de negocio
 - Revisión de enlaces entre formularios
 - Validación de datos de entrada
+- Limpieza de código redundante
