@@ -31,3 +31,7 @@
 ## 8. Pruebas de Filtros y Búsqueda
 - Búsqueda por nombre, código y rango de fechas.
 - Manejo de resultados vacíos sin bloqueos.
+
+## 9. Pruebas de Rendimiento Básico
+- Tiempo de respuesta en carga de listados.
+- Estabilidad general durante uso continuo.
