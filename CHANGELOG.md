@@ -41,3 +41,4 @@
 - Ajustes en módulo de reportes y exportación
 - Corrección de formatos de fecha y moneda
 - Revisión de controles de interfaz y botones
+- Optimización de carga en listados
