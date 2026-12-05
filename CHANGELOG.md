@@ -42,3 +42,4 @@
 - Corrección de formatos de fecha y moneda
 - Revisión de controles de interfaz y botones
 - Optimización de carga en listados
+- Corrección de validaciones duplicadas
