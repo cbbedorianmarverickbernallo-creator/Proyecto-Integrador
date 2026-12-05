@@ -29,3 +29,4 @@
 - Documentación final de módulos
 - Ajuste en consultas de búsqueda
 - Mejora en mensajes de alerta
+- Validación de cierre de sesión
