@@ -17,3 +17,4 @@
 - Validaciones en formularios
 - Optimización de consultas
 - Manejo de excepciones
+- Ajustes de interfaz
