@@ -25,3 +25,4 @@
 - Revisión de enlaces entre formularios
 - Validación de datos de entrada
 - Limpieza de código redundante
+- Pruebas de integración
