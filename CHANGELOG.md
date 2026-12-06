@@ -43,3 +43,4 @@
 - Revisión de controles de interfaz y botones
 - Optimización de carga en listados
 - Corrección de validaciones duplicadas
+- Pruebas de usuario y flujo completo
