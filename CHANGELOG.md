@@ -7,3 +7,4 @@
 - Optimización de consultas
 - Manejo de excepciones
 - Ajustes de interfaz
+- Pruebas funcionales
