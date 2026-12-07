@@ -35,3 +35,7 @@
 ## 9. Pruebas de Rendimiento Básico
 - Tiempo de respuesta en carga de listados.
 - Estabilidad general durante uso continuo.
+
+## 10. Cierre de QA
+- Todos los módulos principales probados y aprobados.
+- Listo para presentación final.
