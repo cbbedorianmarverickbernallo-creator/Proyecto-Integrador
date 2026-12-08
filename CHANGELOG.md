@@ -44,3 +44,4 @@
 - Optimización de carga en listados
 - Corrección de validaciones duplicadas
 - Pruebas de usuario y flujo completo
+- Actualización de manual de uso
