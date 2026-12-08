@@ -26,3 +26,4 @@
 - Validación de datos de entrada
 - Limpieza de código redundante
 - Pruebas de integración
+- Documentación final de módulos
