@@ -34,3 +34,4 @@
 - Ajuste en consultas de búsqueda
 - Mejora en mensajes de alerta
 - Validación de cierre de sesión
+- Verificación de compilación final
