@@ -57,7 +57,7 @@ public sealed class FormSplash : Form
     {
         try
         {
-            _estadoTexto = "Conectando con Microsoft SQL Server (FundacionUnifranzDB)...";
+            _estadoTexto = "Conectando con AIVEN MySql (FundacionUnifranzDB)...";
             _progresoObjetivo = 35;
             await Task.Delay(320);
 

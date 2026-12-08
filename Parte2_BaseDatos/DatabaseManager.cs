@@ -1,40 +1,55 @@
 // ============================================================================
-// PARTE 2: MOTOR MICROSOFT SQL SERVER (10 TABLAS 3FN CON CLAVES FORANEAS)
+// PARTE 2: MOTOR AIVEN MYSQL (10 TABLAS 3FN CON CLAVES FORANEAS)
 // Archivo: Parte2_BaseDatos/DatabaseManager.cs
 // ============================================================================
 
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
-using Microsoft.Data.SqlClient;
+using MySqlConnector;
 using FundacionUnifranz.Models;
 
 namespace FundacionUnifranz.Data;
 
+internal static class JsonObjectHelper
+{
+    public static void GuardarCadenaMySql(string path, string connectionString)
+    {
+        System.Text.Json.Nodes.JsonObject root;
+        try
+        {
+            root = File.Exists(path)
+                ? System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path)) as System.Text.Json.Nodes.JsonObject ?? new()
+                : new();
+        }
+        catch { root = new(); }
+        if (root["ConnectionStrings"] is not System.Text.Json.Nodes.JsonObject cs)
+        {
+            cs = new System.Text.Json.Nodes.JsonObject();
+            root["ConnectionStrings"] = cs;
+        }
+        cs["MySql"] = connectionString;
+        File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+    }
+}
+
 /// <summary>
-/// Repositorio relacional completo en Microsoft SQL Server (10 tablas 3FN):
+/// Repositorio relacional completo en MySQL (10 tablas 3FN):
 /// Roles, Sedes, Usuarios, Administrativos, Estudiantes, Proyectos,
 /// BecasOtorgadas, Actividades, MovimientosFinancieros y BitacoraAuditoria.
 /// </summary>
 public sealed class DatabaseManager
 {
-    private const string DefaultConnectionString =
-        "Server=(localdb)\\MSSQLLocalDB;Database=FundacionUnifranzDB;Trusted_Connection=True;TrustServerCertificate=True;Connect Timeout=5;";
-
-    private static readonly string[] InstanciasCandidatas =
-    {
-        "(localdb)\\MSSQLLocalDB",
-        "localhost\\SQLEXPRESS",
-        ".\\SQLEXPRESS",
-        "localhost",
-        "(localdb)\\ProjectModels"
-    };
+    private const string DefaultHost = "mysql-2e51e26-einarbernalloza45-61d8.d.aivencloud.com";
+    private const uint DefaultPort = 13895;
+    private const string DefaultDatabase = "FundacionUnifranzDB";
+    private const string DefaultUser = "avnadmin";
 
     private string _connectionString;
     private LocalDatabaseStore? _local;
     public bool UsarModoLocal { get; private set; }
     public string DatabaseInfo { get; private set; }
-    public string ServidorActual => new SqlConnectionStringBuilder(_connectionString).DataSource;
+    public string? UltimoErrorConexion { get; private set; }
+    public string ServidorActual => new MySqlConnectionStringBuilder(_connectionString).Server;
 
     private static string RutaBaseLocalJson =>
         Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "FundacionUnifranz_LocalDB_v3.json");
@@ -44,16 +59,44 @@ public sealed class DatabaseManager
         _connectionString = !string.IsNullOrWhiteSpace(customConnectionString)
             ? customConnectionString
             : LeerCadenaDesdeConfiguracion();
-
-        var builder = new SqlConnectionStringBuilder(_connectionString);
-        DatabaseInfo = $"{builder.DataSource} / {builder.InitialCatalog}";
+        var builder = new MySqlConnectionStringBuilder(_connectionString);
+        DatabaseInfo = $"{builder.Server}:{builder.Port} / {builder.Database}";
     }
 
-    public void ActivarModoLocal()
+    private static string LeerCadenaDesdeConfiguracion()
     {
-        UsarModoLocal = true;
-        _local = CargarOCrearBaseLocal();
-        DatabaseInfo = "LocalDB / FundacionUnifranzDB";
+        string? fromEnv = Environment.GetEnvironmentVariable("AIVEN_MYSQL_CONNECTION_STRING");
+        if (!string.IsNullOrWhiteSpace(fromEnv)) return fromEnv;
+
+        try
+        {
+            string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+            if (File.Exists(path))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                if (doc.RootElement.TryGetProperty("ConnectionStrings", out var cs) &&
+                    cs.TryGetProperty("MySql", out var value) &&
+                    !string.IsNullOrWhiteSpace(value.GetString()))
+                    return value.GetString()!;
+            }
+        }
+        catch { }
+
+        string password = Environment.GetEnvironmentVariable("AIVEN_MYSQL_PASSWORD") ?? string.Empty;
+        var b = new MySqlConnectionStringBuilder
+        {
+            Server = Environment.GetEnvironmentVariable("AIVEN_MYSQL_HOST") ?? DefaultHost,
+            Port = uint.TryParse(Environment.GetEnvironmentVariable("AIVEN_MYSQL_PORT"), out uint port) ? port : DefaultPort,
+            Database = Environment.GetEnvironmentVariable("AIVEN_MYSQL_DATABASE") ?? DefaultDatabase,
+            UserID = Environment.GetEnvironmentVariable("AIVEN_MYSQL_USER") ?? DefaultUser,
+            Password = password,
+            SslMode = MySqlSslMode.Required,
+            ConnectionTimeout = 15,
+            DefaultCommandTimeout = 30,
+            AllowUserVariables = true,
+            CharacterSet = "utf8mb4"
+        };
+        return b.ConnectionString;
     }
 
     public bool ProbarYGuardarServidor(string servidor, string? usuarioSql, string? passwordSql, out string error)
@@ -61,83 +104,48 @@ public sealed class DatabaseManager
         error = string.Empty;
         try
         {
-            var b = new SqlConnectionStringBuilder
+            var b = new MySqlConnectionStringBuilder(_connectionString)
             {
-                DataSource = servidor.Trim(),
-                InitialCatalog = "FundacionUnifranzDB",
-                TrustServerCertificate = true,
-                ConnectTimeout = 5
+                Server = servidor.Trim(),
+                UserID = string.IsNullOrWhiteSpace(usuarioSql) ? DefaultUser : usuarioSql.Trim(),
+                Password = passwordSql ?? string.Empty,
+                SslMode = MySqlSslMode.Required,
+                ConnectionTimeout = 10
             };
-
-            if (!string.IsNullOrWhiteSpace(usuarioSql))
-            {
-                b.IntegratedSecurity = false;
-                b.UserID = usuarioSql.Trim();
-                b.Password = passwordSql ?? string.Empty;
-            }
-            else
-            {
-                b.IntegratedSecurity = true;
-            }
-
-            // Probar contra master para validar conectividad antes de guardar
-            var masterBuilder = new SqlConnectionStringBuilder(b.ConnectionString) { InitialCatalog = "master" };
-            using (var testConn = new SqlConnection(masterBuilder.ConnectionString))
-            {
-                testConn.Open();
-            }
-
+            using var test = new MySqlConnection(b.ConnectionString);
+            test.Open();
+            UltimoErrorConexion = null;
             _connectionString = b.ConnectionString;
             UsarModoLocal = false;
-            DatabaseInfo = $"{b.DataSource} / {b.InitialCatalog}";
+            DatabaseInfo = $"{b.Server}:{b.Port} / {b.Database}";
             GuardarCadenaEnConfiguracion(_connectionString);
             return true;
         }
-        catch (Exception ex)
-        {
-            error = ex.Message;
-            return false;
-        }
+        catch (Exception ex) { error = ex.Message; UltimoErrorConexion = ex.Message; return false; }
     }
 
     private static void GuardarCadenaEnConfiguracion(string nuevaCadena)
     {
         try
         {
-            string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
-            var payload = new
-            {
-                ConnectionStrings = new { SqlServer = nuevaCadena }
-            };
-            File.WriteAllText(configPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+            string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+            JsonObjectHelper.GuardarCadenaMySql(path, nuevaCadena);
         }
         catch { }
     }
 
-    private static string LeerCadenaDesdeConfiguracion()
+    private MySqlConnection OpenConnection()
     {
-        try
-        {
-            string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
-            if (!File.Exists(configPath)) return DefaultConnectionString;
-
-            using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
-            if (doc.RootElement.TryGetProperty("ConnectionStrings", out var cs) &&
-                cs.TryGetProperty("SqlServer", out var val) &&
-                !string.IsNullOrWhiteSpace(val.GetString()))
-            {
-                return val.GetString()!;
-            }
-        }
-        catch { }
-        return DefaultConnectionString;
-    }
-
-    private SqlConnection OpenConnection()
-    {
-        var conn = new SqlConnection(_connectionString);
+        var conn = new MySqlConnection(_connectionString);
         conn.Open();
         return conn;
+    }
+
+    public void ActivarModoLocal()
+    {
+        UsarModoLocal = true;
+        _local = CargarOCrearBaseLocal();
+        DatabaseInfo = "Respaldo local JSON / FundacionUnifranzDB";
     }
 
     // ------------------------------------------------------------------------
@@ -154,311 +162,217 @@ public sealed class DatabaseManager
 
         try
         {
-            AsegurarBaseDeDatosExiste();
+            using var conn = OpenConnection();
+            CrearTablasSiNoExisten(conn);
+            SeedDatosIniciales(conn);
+            UltimoErrorConexion = null;
         }
-        catch
+        catch (Exception ex)
         {
-            // Conexion automatica silenciosa cuando SQL Server no esta iniciado en el equipo
+            // Conserva el funcionamiento mediante JSON y deja el motivo disponible para la interfaz/log.
+            UltimoErrorConexion = ex.Message;
             ActivarModoLocal();
-            return;
         }
+    }
 
-        using var conn = OpenConnection();
+    private static void CrearTablasSiNoExisten(MySqlConnection conn)
+    {
+        string sql = @"
+        CREATE TABLE IF NOT EXISTS Roles (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            Nombre VARCHAR(40) NOT NULL UNIQUE,
+            Descripcion VARCHAR(200) NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+        CREATE TABLE IF NOT EXISTS Sedes (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            Nombre VARCHAR(60) NOT NULL UNIQUE,
+            Ciudad VARCHAR(60) NOT NULL,
+            Direccion VARCHAR(180) NOT NULL,
+            Activa TINYINT(1) NOT NULL DEFAULT 1
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+        CREATE TABLE IF NOT EXISTS Usuarios (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            Username VARCHAR(60) NOT NULL UNIQUE,
+            PasswordHash VARCHAR(255) NOT NULL,
+            NombreCompleto VARCHAR(120) NOT NULL,
+            Correo VARCHAR(150) NOT NULL UNIQUE,
+            RolId INT NOT NULL,
+            SedeId INT NOT NULL,
+            Activo TINYINT(1) NOT NULL DEFAULT 1,
+            UltimoAcceso VARCHAR(40) NOT NULL DEFAULT 'Sin accesos previos',
+            CONSTRAINT FK_Usuarios_Roles FOREIGN KEY (RolId) REFERENCES Roles(Id),
+            CONSTRAINT FK_Usuarios_Sedes FOREIGN KEY (SedeId) REFERENCES Sedes(Id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+        CREATE TABLE IF NOT EXISTS Administrativos (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            UsuarioId INT NOT NULL UNIQUE,
+            SedeId INT NOT NULL,
+            Nombres VARCHAR(80) NOT NULL,
+            Apellidos VARCHAR(80) NOT NULL,
+            CI VARCHAR(25) NOT NULL UNIQUE,
+            Cargo VARCHAR(80) NOT NULL,
+            Telefono VARCHAR(30) NOT NULL,
+            CONSTRAINT FK_Administrativos_Usuarios FOREIGN KEY (UsuarioId) REFERENCES Usuarios(Id),
+            CONSTRAINT FK_Administrativos_Sedes FOREIGN KEY (SedeId) REFERENCES Sedes(Id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+        CREATE TABLE IF NOT EXISTS Estudiantes (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            UsuarioId INT NOT NULL UNIQUE,
+            SedeId INT NOT NULL,
+            Nombres VARCHAR(80) NOT NULL,
+            Apellidos VARCHAR(80) NOT NULL,
+            CI VARCHAR(25) NOT NULL UNIQUE,
+            CodigoEstudiante VARCHAR(30) NOT NULL UNIQUE,
+            Carrera VARCHAR(100) NOT NULL,
+            Semestre INT NOT NULL,
+            Promedio DECIMAL(5,2) NOT NULL,
+            Telefono VARCHAR(30) NOT NULL,
+            CONSTRAINT FK_Estudiantes_Usuarios FOREIGN KEY (UsuarioId) REFERENCES Usuarios(Id),
+            CONSTRAINT FK_Estudiantes_Sedes FOREIGN KEY (SedeId) REFERENCES Sedes(Id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+        CREATE TABLE IF NOT EXISTS Proyectos (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            Codigo VARCHAR(30) NOT NULL UNIQUE,
+            Nombre VARCHAR(150) NOT NULL,
+            Categoria VARCHAR(80) NOT NULL,
+            SedeId INT NOT NULL,
+            AdministrativoId INT NOT NULL,
+            FechaInicio DATE NOT NULL,
+            FechaFin DATE NOT NULL,
+            BeneficiariosMeta INT NOT NULL DEFAULT 50,
+            BeneficiariosActuales INT NOT NULL DEFAULT 0,
+            PresupuestoBs DECIMAL(18,2) NOT NULL DEFAULT 0,
+            EjecutadoBs DECIMAL(18,2) NOT NULL DEFAULT 0,
+            Estado VARCHAR(40) NOT NULL,
+            Descripcion VARCHAR(500) NOT NULL,
+            CONSTRAINT FK_Proyectos_Sedes FOREIGN KEY (SedeId) REFERENCES Sedes(Id),
+            CONSTRAINT FK_Proyectos_Administrativos FOREIGN KEY (AdministrativoId) REFERENCES Administrativos(Id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+        CREATE TABLE IF NOT EXISTS BecasOtorgadas (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            Codigo VARCHAR(30) NOT NULL UNIQUE,
+            ProyectoId INT NOT NULL,
+            EstudianteId INT NOT NULL,
+            AdministrativoId INT NULL,
+            PorcentajeBeca INT NOT NULL,
+            MontoAsignadoBs DECIMAL(18,2) NOT NULL DEFAULT 0,
+            FechaSolicitud DATE NOT NULL DEFAULT (CURRENT_DATE),
+            Estado VARCHAR(30) NOT NULL DEFAULT 'Pendiente',
+            Observacion VARCHAR(350) NOT NULL DEFAULT '',
+            CONSTRAINT FK_Becas_Proyectos FOREIGN KEY (ProyectoId) REFERENCES Proyectos(Id),
+            CONSTRAINT FK_Becas_Estudiantes FOREIGN KEY (EstudianteId) REFERENCES Estudiantes(Id),
+            CONSTRAINT FK_Becas_Administrativos FOREIGN KEY (AdministrativoId) REFERENCES Administrativos(Id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+        CREATE TABLE IF NOT EXISTS Actividades (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            Codigo VARCHAR(20) NOT NULL UNIQUE,
+            ProyectoId INT NOT NULL,
+            SedeId INT NOT NULL,
+            AdministrativoId INT NOT NULL,
+            Titulo VARCHAR(160) NOT NULL,
+            Beneficiarios INT NOT NULL DEFAULT 0,
+            Fecha DATE NOT NULL,
+            Estado VARCHAR(40) NOT NULL,
+            EsEventoDelMes TINYINT(1) NOT NULL DEFAULT 0,
+            Descripcion VARCHAR(500) NOT NULL,
+            CONSTRAINT FK_Actividades_Proyectos FOREIGN KEY (ProyectoId) REFERENCES Proyectos(Id),
+            CONSTRAINT FK_Actividades_Sedes FOREIGN KEY (SedeId) REFERENCES Sedes(Id),
+            CONSTRAINT FK_Actividades_Administrativos FOREIGN KEY (AdministrativoId) REFERENCES Administrativos(Id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+        CREATE TABLE IF NOT EXISTS MovimientosFinancieros (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            NumeroComprobante VARCHAR(40) NOT NULL UNIQUE,
+            ProyectoId INT NOT NULL,
+            BecaId INT NULL,
+            AdministrativoId INT NOT NULL,
+            Tipo VARCHAR(20) NOT NULL,
+            Concepto VARCHAR(240) NOT NULL,
+            MontoBs DECIMAL(18,2) NOT NULL,
+            FechaMovimiento DATE NOT NULL DEFAULT (CURRENT_DATE),
+            CONSTRAINT FK_Finanzas_Proyectos FOREIGN KEY (ProyectoId) REFERENCES Proyectos(Id),
+            CONSTRAINT FK_Finanzas_Becas FOREIGN KEY (BecaId) REFERENCES BecasOtorgadas(Id),
+            CONSTRAINT FK_Finanzas_Administrativos FOREIGN KEY (AdministrativoId) REFERENCES Administrativos(Id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+        CREATE TABLE IF NOT EXISTS BitacoraAuditoria (
+            Id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            UsuarioId INT NULL,
+            Accion VARCHAR(80) NOT NULL,
+            Modulo VARCHAR(60) NOT NULL,
+            Detalle VARCHAR(400) NOT NULL,
+            FechaHora DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT FK_Bitacora_Usuarios FOREIGN KEY (UsuarioId) REFERENCES Usuarios(Id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;";
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-            IF OBJECT_ID(N'dbo.Roles', N'U') IS NULL
-            CREATE TABLE dbo.Roles (
-                Id          INT IDENTITY(1,1) PRIMARY KEY,
-                Nombre      NVARCHAR(40)  NOT NULL UNIQUE,
-                Descripcion NVARCHAR(200) NOT NULL
-            );
-
-            IF OBJECT_ID(N'dbo.Sedes', N'U') IS NULL
-            CREATE TABLE dbo.Sedes (
-                Id        INT IDENTITY(1,1) PRIMARY KEY,
-                Nombre    NVARCHAR(60)  NOT NULL UNIQUE,
-                Ciudad    NVARCHAR(60)  NOT NULL,
-                Direccion NVARCHAR(180) NOT NULL,
-                Activa    BIT           NOT NULL DEFAULT 1
-            );
-
-            IF OBJECT_ID(N'dbo.Usuarios', N'U') IS NULL
-            CREATE TABLE dbo.Usuarios (
-                Id             INT IDENTITY(1,1) PRIMARY KEY,
-                Username       NVARCHAR(60)  NOT NULL UNIQUE,
-                PasswordHash   NVARCHAR(255) NOT NULL,
-                NombreCompleto NVARCHAR(120) NOT NULL,
-                Correo         NVARCHAR(150) NOT NULL UNIQUE,
-                RolId          INT           NOT NULL,
-                SedeId         INT           NOT NULL,
-                Activo         BIT           NOT NULL DEFAULT 1,
-                UltimoAcceso   NVARCHAR(40)  NOT NULL DEFAULT N'Sin accesos previos',
-                CONSTRAINT FK_Usuarios_Roles FOREIGN KEY (RolId) REFERENCES dbo.Roles(Id),
-                CONSTRAINT FK_Usuarios_Sedes FOREIGN KEY (SedeId) REFERENCES dbo.Sedes(Id)
-            );
-
-            IF OBJECT_ID(N'dbo.Administrativos', N'U') IS NULL
-            CREATE TABLE dbo.Administrativos (
-                Id        INT IDENTITY(1,1) PRIMARY KEY,
-                UsuarioId INT           NOT NULL UNIQUE,
-                SedeId    INT           NOT NULL,
-                Nombres   NVARCHAR(80)  NOT NULL,
-                Apellidos NVARCHAR(80)  NOT NULL,
-                CI        NVARCHAR(25)  NOT NULL UNIQUE,
-                Cargo     NVARCHAR(80)  NOT NULL,
-                Telefono  NVARCHAR(30)  NOT NULL,
-                CONSTRAINT FK_Administrativos_Usuarios FOREIGN KEY (UsuarioId) REFERENCES dbo.Usuarios(Id),
-                CONSTRAINT FK_Administrativos_Sedes    FOREIGN KEY (SedeId)    REFERENCES dbo.Sedes(Id)
-            );
-
-            IF OBJECT_ID(N'dbo.Estudiantes', N'U') IS NULL
-            CREATE TABLE dbo.Estudiantes (
-                Id               INT IDENTITY(1,1) PRIMARY KEY,
-                UsuarioId        INT           NOT NULL UNIQUE,
-                SedeId           INT           NOT NULL,
-                Nombres          NVARCHAR(80)  NOT NULL,
-                Apellidos        NVARCHAR(80)  NOT NULL,
-                CI               NVARCHAR(25)  NOT NULL UNIQUE,
-                CodigoEstudiante NVARCHAR(30)  NOT NULL UNIQUE,
-                Carrera          NVARCHAR(100) NOT NULL,
-                Semestre         INT           NOT NULL,
-                Promedio         DECIMAL(5,2)  NOT NULL,
-                Telefono         NVARCHAR(30)  NOT NULL,
-                CONSTRAINT FK_Estudiantes_Usuarios FOREIGN KEY (UsuarioId) REFERENCES dbo.Usuarios(Id),
-                CONSTRAINT FK_Estudiantes_Sedes    FOREIGN KEY (SedeId)    REFERENCES dbo.Sedes(Id)
-            );
-
-            IF OBJECT_ID(N'dbo.Proyectos', N'U') IS NULL
-            CREATE TABLE dbo.Proyectos (
-                Id                    INT IDENTITY(1,1) PRIMARY KEY,
-                Codigo                NVARCHAR(30)  NOT NULL UNIQUE,
-                Nombre                NVARCHAR(150) NOT NULL,
-                Categoria             NVARCHAR(80)  NOT NULL,
-                SedeId                INT           NOT NULL,
-                AdministrativoId      INT           NOT NULL,
-                FechaInicio           DATE          NOT NULL,
-                FechaFin              DATE          NOT NULL,
-                BeneficiariosMeta     INT           NOT NULL DEFAULT 50,
-                BeneficiariosActuales INT           NOT NULL DEFAULT 0,
-                PresupuestoBs         DECIMAL(18,2) NOT NULL DEFAULT 0,
-                EjecutadoBs           DECIMAL(18,2) NOT NULL DEFAULT 0,
-                Estado                NVARCHAR(40)  NOT NULL,
-                Descripcion           NVARCHAR(500) NOT NULL,
-                CONSTRAINT FK_Proyectos_Sedes           FOREIGN KEY (SedeId)           REFERENCES dbo.Sedes(Id),
-                CONSTRAINT FK_Proyectos_Administrativos FOREIGN KEY (AdministrativoId) REFERENCES dbo.Administrativos(Id)
-            );
-
-            IF OBJECT_ID(N'dbo.BecasOtorgadas', N'U') IS NULL
-            CREATE TABLE dbo.BecasOtorgadas (
-                Id               INT IDENTITY(1,1) PRIMARY KEY,
-                Codigo           NVARCHAR(30)  NOT NULL UNIQUE,
-                ProyectoId       INT           NOT NULL,
-                EstudianteId     INT           NOT NULL,
-                AdministrativoId INT           NULL,
-                PorcentajeBeca   INT           NOT NULL,
-                MontoAsignadoBs  DECIMAL(18,2) NOT NULL DEFAULT 0,
-                FechaSolicitud   DATE          NOT NULL DEFAULT CAST(GETDATE() AS DATE),
-                Estado           NVARCHAR(30)  NOT NULL DEFAULT N'Pendiente',
-                Observacion      NVARCHAR(350) NOT NULL DEFAULT N'',
-                CONSTRAINT FK_Becas_Proyectos       FOREIGN KEY (ProyectoId)       REFERENCES dbo.Proyectos(Id),
-                CONSTRAINT FK_Becas_Estudiantes     FOREIGN KEY (EstudianteId)     REFERENCES dbo.Estudiantes(Id),
-                CONSTRAINT FK_Becas_Administrativos FOREIGN KEY (AdministrativoId) REFERENCES dbo.Administrativos(Id)
-            );
-
-            IF OBJECT_ID(N'dbo.Actividades', N'U') IS NULL
-            CREATE TABLE dbo.Actividades (
-                Id               INT IDENTITY(1,1) PRIMARY KEY,
-                Codigo           NVARCHAR(20)  NOT NULL UNIQUE,
-                ProyectoId       INT           NOT NULL,
-                SedeId           INT           NOT NULL,
-                AdministrativoId INT           NOT NULL,
-                Titulo           NVARCHAR(160) NOT NULL,
-                Beneficiarios    INT           NOT NULL DEFAULT 0,
-                Fecha            DATE          NOT NULL,
-                Estado           NVARCHAR(40)  NOT NULL,
-                EsEventoDelMes   BIT           NOT NULL DEFAULT 0,
-                Descripcion      NVARCHAR(500) NOT NULL,
-                CONSTRAINT FK_Actividades_Proyectos       FOREIGN KEY (ProyectoId)       REFERENCES dbo.Proyectos(Id),
-                CONSTRAINT FK_Actividades_Sedes           FOREIGN KEY (SedeId)           REFERENCES dbo.Sedes(Id),
-                CONSTRAINT FK_Actividades_Administrativos FOREIGN KEY (AdministrativoId) REFERENCES dbo.Administrativos(Id)
-            );
-
-            IF OBJECT_ID(N'dbo.MovimientosFinancieros', N'U') IS NULL
-            CREATE TABLE dbo.MovimientosFinancieros (
-                Id                INT IDENTITY(1,1) PRIMARY KEY,
-                NumeroComprobante NVARCHAR(40)  NOT NULL UNIQUE,
-                ProyectoId        INT           NOT NULL,
-                BecaId            INT           NULL,
-                AdministrativoId  INT           NOT NULL,
-                Tipo              NVARCHAR(20)  NOT NULL,
-                Concepto          NVARCHAR(240) NOT NULL,
-                MontoBs           DECIMAL(18,2) NOT NULL,
-                FechaMovimiento   DATE          NOT NULL DEFAULT CAST(GETDATE() AS DATE),
-                CONSTRAINT FK_Finanzas_Proyectos       FOREIGN KEY (ProyectoId)       REFERENCES dbo.Proyectos(Id),
-                CONSTRAINT FK_Finanzas_Becas           FOREIGN KEY (BecaId)           REFERENCES dbo.BecasOtorgadas(Id),
-                CONSTRAINT FK_Finanzas_Administrativos FOREIGN KEY (AdministrativoId) REFERENCES dbo.Administrativos(Id)
-            );
-
-            IF OBJECT_ID(N'dbo.BitacoraAuditoria', N'U') IS NULL
-            CREATE TABLE dbo.BitacoraAuditoria (
-                Id        INT IDENTITY(1,1) PRIMARY KEY,
-                UsuarioId INT           NULL,
-                Accion    NVARCHAR(80)  NOT NULL,
-                Modulo    NVARCHAR(60)  NOT NULL,
-                Detalle   NVARCHAR(400) NOT NULL,
-                FechaHora DATETIME2     NOT NULL DEFAULT SYSDATETIME(),
-                CONSTRAINT FK_Bitacora_Usuarios FOREIGN KEY (UsuarioId) REFERENCES dbo.Usuarios(Id) ON DELETE SET NULL
-            );
-        ";
+        cmd.CommandText = sql;
         cmd.ExecuteNonQuery();
-
-        SeedDatosIniciales(conn);
     }
 
-    private static void IntentarIniciarLocalDbSilencioso()
-    {
-        try
-        {
-            using var proc = Process.Start(new ProcessStartInfo
-            {
-                FileName = "sqllocaldb",
-                Arguments = "start MSSQLLocalDB",
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            });
-            proc?.WaitForExit(800);
-        }
-        catch { }
-    }
-
-    private void AsegurarBaseDeDatosExiste()
-    {
-        IntentarIniciarLocalDbSilencioso();
-
-        var builder = new SqlConnectionStringBuilder(_connectionString);
-        string dbName = string.IsNullOrWhiteSpace(builder.InitialCatalog)
-            ? "FundacionUnifranzDB"
-            : builder.InitialCatalog;
-
-        // 1. Intentar primero el servidor configurado y luego autodetectar instancias locales (timeout rapido 1s)
-        var candidatos = new List<string> { _connectionString };
-        foreach (string inst in InstanciasCandidatas)
-        {
-            if (inst.Equals(builder.DataSource, StringComparison.OrdinalIgnoreCase)) continue;
-            var alt = new SqlConnectionStringBuilder
-            {
-                DataSource = inst,
-                InitialCatalog = dbName,
-                IntegratedSecurity = true,
-                TrustServerCertificate = true,
-                ConnectTimeout = 1
-            };
-            candidatos.Add(alt.ConnectionString);
-        }
-
-        Exception? ultimoError = null;
-        foreach (string cs in candidatos)
-        {
-            try
-            {
-                var masterBuilder = new SqlConnectionStringBuilder(cs)
-                {
-                    InitialCatalog = "master",
-                    ConnectTimeout = 1
-                };
-                using var masterConn = new SqlConnection(masterBuilder.ConnectionString);
-                masterConn.Open();
-
-                using var cmd = masterConn.CreateCommand();
-                cmd.CommandText = @"
-                    IF DB_ID(@dbName) IS NULL
-                    BEGIN
-                        DECLARE @sql NVARCHAR(MAX) = N'CREATE DATABASE ' + QUOTENAME(@dbName) + N';';
-                        EXEC sp_executesql @sql;
-                    END";
-                cmd.Parameters.AddWithValue("@dbName", dbName);
-                cmd.ExecuteNonQuery();
-
-                if (!cs.Equals(_connectionString, StringComparison.OrdinalIgnoreCase))
-                {
-                    _connectionString = cs;
-                    var okBuilder = new SqlConnectionStringBuilder(_connectionString);
-                    DatabaseInfo = $"{okBuilder.DataSource} / {okBuilder.InitialCatalog}";
-                    GuardarCadenaEnConfiguracion(_connectionString);
-                }
-                return;
-            }
-            catch (Exception ex)
-            {
-                ultimoError = ex;
-            }
-        }
-
-        throw new InvalidOperationException(
-            $"No se encontró ninguna instancia activa de SQL Server (se probó {builder.DataSource}, LocalDB, SQLEXPRESS y localhost). Detalle: {ultimoError?.Message}",
-            ultimoError
-        );
-    }
-
-    private void SeedDatosIniciales(SqlConnection conn)
+    private void SeedDatosIniciales(MySqlConnection conn)
     {
         using var tx = conn.BeginTransaction();
 
-        if (ContarFilas(conn, tx, "dbo.Roles") == 0)
+        if (ContarFilas(conn, tx, "Roles") == 0)
         {
             Exec(conn, tx, @"
-                INSERT INTO dbo.Roles (Nombre, Descripcion) VALUES
-                (N'Administrativo', N'Gestión integral de proyectos, actividades, becas, finanzas y usuarios.'),
-                (N'Estudiante',     N'Portal estudiantil para convocatorias y postulaciones a becas.');");
+                INSERT INTO Roles (Nombre, Descripcion) VALUES
+                ('Administrativo', 'Gestión integral de proyectos, actividades, becas, finanzas y usuarios.'),
+                ('Estudiante',     'Portal estudiantil para convocatorias y postulaciones a becas.');");
         }
 
-        if (ContarFilas(conn, tx, "dbo.Sedes") == 0)
+        if (ContarFilas(conn, tx, "Sedes") == 0)
         {
             Exec(conn, tx, @"
-                INSERT INTO dbo.Sedes (Nombre, Ciudad, Direccion, Activa) VALUES
-                (N'La Paz',     N'La Paz',     N'Av. Héroes del Acre N° 1855, San Pedro', 1),
-                (N'Cochabamba', N'Cochabamba', N'Av. Villarroel esq. c. Portales N° 359', 1),
-                (N'Santa Cruz', N'Santa Cruz', N'Av. Busch esq. 2do Anillo N° 1113',      1),
-                (N'El Alto',    N'El Alto',    N'Av. del Aeropuerto Internacional N° 1015', 1);");
+                INSERT INTO Sedes (Nombre, Ciudad, Direccion, Activa) VALUES
+                ('La Paz',     'La Paz',     'Av. Héroes del Acre N° 1855, San Pedro', 1),
+                ('Cochabamba', 'Cochabamba', 'Av. Villarroel esq. c. Portales N° 359', 1),
+                ('Santa Cruz', 'Santa Cruz', 'Av. Busch esq. 2do Anillo N° 1113',      1),
+                ('El Alto',    'El Alto',    'Av. del Aeropuerto Internacional N° 1015', 1);");
         }
 
-        if (ContarFilas(conn, tx, "dbo.Usuarios") > 0)
+        if (ContarFilas(conn, tx, "Usuarios") > 0)
         {
             tx.Commit();
             return;
         }
 
-        int rolAdm   = ObtenerIdPorNombre(conn, tx, "dbo.Roles", "Administrativo");
-        int rolEst   = ObtenerIdPorNombre(conn, tx, "dbo.Roles", "Estudiante");
+        int rolAdm = ObtenerIdPorNombre(conn, tx, "Roles", "Administrativo");
+        int rolEst = ObtenerIdPorNombre(conn, tx, "Roles", "Estudiante");
 
-        int sedeLpz  = ObtenerIdPorNombre(conn, tx, "dbo.Sedes", "La Paz");
-        int sedeCbba = ObtenerIdPorNombre(conn, tx, "dbo.Sedes", "Cochabamba");
-        int sedeScz  = ObtenerIdPorNombre(conn, tx, "dbo.Sedes", "Santa Cruz");
-        int sedeEal  = ObtenerIdPorNombre(conn, tx, "dbo.Sedes", "El Alto");
+        int sedeLpz = ObtenerIdPorNombre(conn, tx, "Sedes", "La Paz");
+        int sedeCbba = ObtenerIdPorNombre(conn, tx, "Sedes", "Cochabamba");
+        int sedeScz = ObtenerIdPorNombre(conn, tx, "Sedes", "Santa Cruz");
+        int sedeEal = ObtenerIdPorNombre(conn, tx, "Sedes", "El Alto");
 
         // Usuarios Administrativos (4 sedes oficiales)
-        int uAdmLpz  = InsertarUsuarioSeed(conn, tx, "adm.lpz",  "AdmLpz#26",  "Dra. Valeria Mendoza",     "adm.lpz@fundacionunifranz.org",  rolAdm, sedeLpz);
-        int uAdmCbba = InsertarUsuarioSeed(conn, tx, "adm.cbba", "AdmCbba#26", "Lic. Juan Pérez Morales",  "adm.cbba@fundacionunifranz.org", rolAdm, sedeCbba);
-        int uAdmScz  = InsertarUsuarioSeed(conn, tx, "adm.scz",  "AdmScz#26",  "Lic. María Gómez Salazar", "adm.scz@fundacionunifranz.org",  rolAdm, sedeScz);
-        int uAdmEal  = InsertarUsuarioSeed(conn, tx, "adm.eal",  "AdmEal#26",  "Ing. Roberto Mamani",      "adm.eal@fundacionunifranz.org",  rolAdm, sedeEal);
+        int uAdmLpz = InsertarUsuarioSeed(conn, tx, "adm.lpz", "AdmLpz#26", "Dra. Valeria Mendoza", "adm.lpz@fundacionunifranz.org", rolAdm, sedeLpz);
+        int uAdmCbba = InsertarUsuarioSeed(conn, tx, "adm.cbba", "AdmCbba#26", "Lic. Juan Pérez Morales", "adm.cbba@fundacionunifranz.org", rolAdm, sedeCbba);
+        int uAdmScz = InsertarUsuarioSeed(conn, tx, "adm.scz", "AdmScz#26", "Lic. María Gómez Salazar", "adm.scz@fundacionunifranz.org", rolAdm, sedeScz);
+        int uAdmEal = InsertarUsuarioSeed(conn, tx, "adm.eal", "AdmEal#26", "Ing. Roberto Mamani", "adm.eal@fundacionunifranz.org", rolAdm, sedeEal);
 
-        int admCarlos = InsertarAdminSeed(conn, tx, uAdmLpz,  sedeLpz,  "Valeria", "Mendoza",       "4821901 LP", "Directora Ejecutiva",     "71500110");
-        int admJuan   = InsertarAdminSeed(conn, tx, uAdmCbba, sedeCbba, "Juan",    "Pérez Morales", "6890412 CB", "Coordinador de Becas",    "72544102");
-        int admMaria  = InsertarAdminSeed(conn, tx, uAdmScz,  sedeScz,  "María",   "Gómez Salazar", "7823110 SC", "Coordinadora Financiera", "76489120");
-        _             = InsertarAdminSeed(conn, tx, uAdmEal,  sedeEal,  "Roberto", "Mamani",        "6942015 LP", "Coordinador de Sede",     "71904412");
+        int admCarlos = InsertarAdminSeed(conn, tx, uAdmLpz, sedeLpz, "Valeria", "Mendoza", "4821901 LP", "Directora Ejecutiva", "71500110");
+        int admJuan = InsertarAdminSeed(conn, tx, uAdmCbba, sedeCbba, "Juan", "Pérez Morales", "6890412 CB", "Coordinador de Becas", "72544102");
+        int admMaria = InsertarAdminSeed(conn, tx, uAdmScz, sedeScz, "María", "Gómez Salazar", "7823110 SC", "Coordinadora Financiera", "76489120");
+        _ = InsertarAdminSeed(conn, tx, uAdmEal, sedeEal, "Roberto", "Mamani", "6942015 LP", "Coordinador de Sede", "71904412");
 
         // Usuarios Estudiantes (4 sedes oficiales)
-        int uSofia  = InsertarUsuarioSeed(conn, tx, "est.sofia",  "EstLpz#26",  "Sofía Condori Mamani",   "sofia.condori@estudiantes.unifranz.edu.bo",  rolEst, sedeLpz);
-        int uCamila = InsertarUsuarioSeed(conn, tx, "est.camila", "EstCbba#26", "Camila Vargas Rojas",    "camila.vargas@estudiantes.unifranz.edu.bo",  rolEst, sedeCbba);
-        int uDiego  = InsertarUsuarioSeed(conn, tx, "est.diego",  "EstScz#26",  "Diego Rojas Justiniano", "diego.rojas@estudiantes.unifranz.edu.bo",    rolEst, sedeScz);
-        int uMateo  = InsertarUsuarioSeed(conn, tx, "est.mateo",  "EstEal#26",  "Mateo Quispe Flores",    "mateo.quispe@estudiantes.unifranz.edu.bo",   rolEst, sedeEal);
+        int uSofia = InsertarUsuarioSeed(conn, tx, "est.sofia", "EstLpz#26", "Sofía Condori Mamani", "sofia.condori@estudiantes.unifranz.edu.bo", rolEst, sedeLpz);
+        int uCamila = InsertarUsuarioSeed(conn, tx, "est.camila", "EstCbba#26", "Camila Vargas Rojas", "camila.vargas@estudiantes.unifranz.edu.bo", rolEst, sedeCbba);
+        int uDiego = InsertarUsuarioSeed(conn, tx, "est.diego", "EstScz#26", "Diego Rojas Justiniano", "diego.rojas@estudiantes.unifranz.edu.bo", rolEst, sedeScz);
+        int uMateo = InsertarUsuarioSeed(conn, tx, "est.mateo", "EstEal#26", "Mateo Quispe Flores", "mateo.quispe@estudiantes.unifranz.edu.bo", rolEst, sedeEal);
 
-        int estSofia = InsertarEstudianteSeed(conn, tx, uSofia,  sedeLpz,  "Sofía",  "Condori Mamani",   "9124587 LP", "SIS-2026-014", "Ingeniería de Sistemas",     6, 91.50m, "76543210");
-        _            = InsertarEstudianteSeed(conn, tx, uCamila, sedeCbba, "Camila", "Vargas Rojas",     "7945112 CB", "ARQ-2026-052", "Arquitectura",               4, 89.80m, "72219834");
-        int estDiego = InsertarEstudianteSeed(conn, tx, uDiego,  sedeScz,  "Diego",  "Rojas Justiniano", "8845120 SC", "MED-2026-089", "Medicina",                   5, 87.20m, "77012345");
-        _            = InsertarEstudianteSeed(conn, tx, uMateo,  sedeEal,  "Mateo",  "Quispe Flores",    "9923410 LP", "ADM-2026-103", "Administración de Empresas", 3, 88.40m, "73218940");
+        int estSofia = InsertarEstudianteSeed(conn, tx, uSofia, sedeLpz, "Sofía", "Condori Mamani", "9124587 LP", "SIS-2026-014", "Ingeniería de Sistemas", 6, 91.50m, "76543210");
+        _ = InsertarEstudianteSeed(conn, tx, uCamila, sedeCbba, "Camila", "Vargas Rojas", "7945112 CB", "ARQ-2026-052", "Arquitectura", 4, 89.80m, "72219834");
+        int estDiego = InsertarEstudianteSeed(conn, tx, uDiego, sedeScz, "Diego", "Rojas Justiniano", "8845120 SC", "MED-2026-089", "Medicina", 5, 87.20m, "77012345");
+        _ = InsertarEstudianteSeed(conn, tx, uMateo, sedeEal, "Mateo", "Quispe Flores", "9923410 LP", "ADM-2026-103", "Administración de Empresas", 3, 88.40m, "73218940");
 
         // Proyectos (relacionados con SedeId y AdministrativoId)
         int p1 = InsertarProyectoSeed(conn, tx, "PRJ-2026-01", "Becas Solidarias", "Becas y Apoyo", sedeLpz, admJuan, new DateTime(2026, 2, 1), new DateTime(2026, 12, 15), 120, 98, 185000m, 152400m, "Activo", "Convocatoria de becas parciales y completas para estudiantes destacados.");
@@ -467,20 +381,20 @@ public sealed class DatabaseManager
         int p4 = InsertarProyectoSeed(conn, tx, "PRJ-2026-04", "Clínica Móvil de Salud Preventiva", "Salud Comunitaria", sedeEal, admJuan, new DateTime(2026, 4, 1), new DateTime(2026, 12, 10), 75, 58, 92000m, 71500m, "Activo", "Jornadas médicas, odontológicas y nutricionales en zonas periurbanas.");
 
         // Becas Otorgadas (relaciona Proyectos <-> Estudiantes <-> Administrativos)
-        int b1 = InsertarBecaSeed(conn, tx, "BEC-2026-001", p1, estSofia, admJuan,  75, 4500m, new DateTime(2026, 8, 12),  "Aprobada",  "Excelencia académica y evaluación socioeconómica aprobada.");
-        int b2 = InsertarBecaSeed(conn, tx, "BEC-2026-002", p4, estDiego, admMaria, 50, 3200m, new DateTime(2026, 10, 5),  "Aprobada",  "Participación activa en brigadas de salud preventiva.");
-        InsertarBecaSeed(conn, tx,          "BEC-2026-003", p3, estSofia, null,     50, 2800m, new DateTime(2026, 11, 20), "Pendiente", "Solicitud enviada desde el Portal del Estudiante.");
+        int b1 = InsertarBecaSeed(conn, tx, "BEC-2026-001", p1, estSofia, admJuan, 75, 4500m, new DateTime(2026, 8, 12), "Aprobada", "Excelencia académica y evaluación socioeconómica aprobada.");
+        int b2 = InsertarBecaSeed(conn, tx, "BEC-2026-002", p4, estDiego, admMaria, 50, 3200m, new DateTime(2026, 10, 5), "Aprobada", "Participación activa en brigadas de salud preventiva.");
+        InsertarBecaSeed(conn, tx, "BEC-2026-003", p3, estSofia, null, 50, 2800m, new DateTime(2026, 11, 20), "Pendiente", "Solicitud enviada desde el Portal del Estudiante.");
 
         // Actividades (relaciona Proyectos <-> Sedes <-> Administrativos)
-        InsertarActividadSeed(conn, tx, "001", p1, sedeLpz,  admJuan,   "Renovación Semestral de Becas II/2026", 42, new DateTime(2026, 11, 24), "Activo",     true, "Evaluación socioeconómica y firma de actas con becarios.");
-        InsertarActividadSeed(conn, tx, "002", p2, sedeCbba, admMaria,  "Clausura y Premiación Feria Tecnológica", 84, new DateTime(2026, 11, 20), "Completado", true, "Premiación de 18 equipos estudiantiles de robótica y software.");
-        InsertarActividadSeed(conn, tx, "003", p3, sedeScz,  admCarlos, "Capacitación Digital Comunitaria",      36, new DateTime(2026, 11, 18), "Completado", true, "Taller práctico para madres emprendedoras del Distrito 4.");
-        InsertarActividadSeed(conn, tx, "004", p4, sedeEal,  admJuan,   "Brigada Médica Ciudad Satélite",        58, new DateTime(2026, 11, 16), "Completado", true, "Atención preventiva en medicina general y odontología escolar.");
+        InsertarActividadSeed(conn, tx, "001", p1, sedeLpz, admJuan, "Renovación Semestral de Becas II/2026", 42, new DateTime(2026, 11, 24), "Activo", true, "Evaluación socioeconómica y firma de actas con becarios.");
+        InsertarActividadSeed(conn, tx, "002", p2, sedeCbba, admMaria, "Clausura y Premiación Feria Tecnológica", 84, new DateTime(2026, 11, 20), "Completado", true, "Premiación de 18 equipos estudiantiles de robótica y software.");
+        InsertarActividadSeed(conn, tx, "003", p3, sedeScz, admCarlos, "Capacitación Digital Comunitaria", 36, new DateTime(2026, 11, 18), "Completado", true, "Taller práctico para madres emprendedoras del Distrito 4.");
+        InsertarActividadSeed(conn, tx, "004", p4, sedeEal, admJuan, "Brigada Médica Ciudad Satélite", 58, new DateTime(2026, 11, 16), "Completado", true, "Atención preventiva en medicina general y odontología escolar.");
 
         // Movimientos Financieros (Modulo Finanzas)
         InsertarFinanzaSeed(conn, tx, "COMP-2026-001", p1, null, admCarlos, "Ingreso", "Aporte institucional Fundación UNIFRANZ gestión 2026", 185000m, new DateTime(2026, 2, 5));
-        InsertarFinanzaSeed(conn, tx, "COMP-2026-002", p1, b1,   admJuan,   "Egreso",  "Desembolso Beca Solidaria BEC-2026-001 (Sofía Quispe)", 4500m,  new DateTime(2026, 8, 18));
-        InsertarFinanzaSeed(conn, tx, "COMP-2026-003", p4, b2,   admMaria,  "Egreso",  "Desembolso Beca Salud Preventiva BEC-2026-002",         3200m,  new DateTime(2026, 10, 12));
+        InsertarFinanzaSeed(conn, tx, "COMP-2026-002", p1, b1, admJuan, "Egreso", "Desembolso Beca Solidaria BEC-2026-001 (Sofía Quispe)", 4500m, new DateTime(2026, 8, 18));
+        InsertarFinanzaSeed(conn, tx, "COMP-2026-003", p4, b2, admMaria, "Egreso", "Desembolso Beca Salud Preventiva BEC-2026-002", 3200m, new DateTime(2026, 10, 12));
 
         tx.Commit();
     }
@@ -527,7 +441,7 @@ public sealed class DatabaseManager
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            INSERT INTO dbo.BitacoraAuditoria (UsuarioId, Accion, Modulo, Detalle)
+            INSERT INTO BitacoraAuditoria (UsuarioId, Accion, Modulo, Detalle)
             VALUES (@uid, @acc, @mod, @det);";
         cmd.Parameters.AddWithValue("@uid", usuarioId.HasValue ? usuarioId.Value : DBNull.Value);
         cmd.Parameters.AddWithValue("@acc", accion);
@@ -548,14 +462,17 @@ public sealed class DatabaseManager
         var list = new List<Sede>();
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT Id, Nombre, Ciudad, Direccion, Activa FROM dbo.Sedes WHERE Activa = 1 ORDER BY Nombre;";
+        cmd.CommandText = "SELECT Id, Nombre, Ciudad, Direccion, Activa FROM Sedes WHERE Activa = 1 ORDER BY Nombre;";
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
             list.Add(new Sede
             {
-                Id = r.GetInt32(0), Nombre = r.GetString(1), Ciudad = r.GetString(2),
-                Direccion = r.GetString(3), Activa = r.GetBoolean(4)
+                Id = r.GetInt32(0),
+                Nombre = r.GetString(1),
+                Ciudad = r.GetString(2),
+                Direccion = r.GetString(3),
+                Activa = r.GetBoolean(4)
             });
         }
         return list;
@@ -569,7 +486,7 @@ public sealed class DatabaseManager
         var list = new List<Rol>();
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT Id, Nombre, Descripcion FROM dbo.Roles ORDER BY Id;";
+        cmd.CommandText = "SELECT Id, Nombre, Descripcion FROM Roles ORDER BY Id;";
         using var r = cmd.ExecuteReader();
         while (r.Read())
             list.Add(new Rol { Id = r.GetInt32(0), Nombre = r.GetString(1), Descripcion = r.GetString(2) });
@@ -586,17 +503,23 @@ public sealed class DatabaseManager
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             SELECT a.Id, a.UsuarioId, a.SedeId, s.Nombre, a.Nombres, a.Apellidos, a.CI, a.Cargo, a.Telefono
-            FROM dbo.Administrativos a
-            INNER JOIN dbo.Sedes s ON s.Id = a.SedeId
+            FROM Administrativos a
+            INNER JOIN Sedes s ON s.Id = a.SedeId
             ORDER BY a.Apellidos, a.Nombres;";
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
             list.Add(new Administrativo
             {
-                Id = r.GetInt32(0), UsuarioId = r.GetInt32(1), SedeId = r.GetInt32(2),
-                SedeNombre = r.GetString(3), Nombres = r.GetString(4), Apellidos = r.GetString(5),
-                CI = r.GetString(6), Cargo = r.GetString(7), Telefono = r.GetString(8)
+                Id = r.GetInt32(0),
+                UsuarioId = r.GetInt32(1),
+                SedeId = r.GetInt32(2),
+                SedeNombre = r.GetString(3),
+                Nombres = r.GetString(4),
+                Apellidos = r.GetString(5),
+                CI = r.GetString(6),
+                Cargo = r.GetString(7),
+                Telefono = r.GetString(8)
             });
         }
         return list;
@@ -613,18 +536,26 @@ public sealed class DatabaseManager
         cmd.CommandText = @"
             SELECT e.Id, e.UsuarioId, e.SedeId, s.Nombre, e.Nombres, e.Apellidos,
                    e.CI, e.CodigoEstudiante, e.Carrera, e.Semestre, e.Promedio, e.Telefono
-            FROM dbo.Estudiantes e
-            INNER JOIN dbo.Sedes s ON s.Id = e.SedeId
+            FROM Estudiantes e
+            INNER JOIN Sedes s ON s.Id = e.SedeId
             ORDER BY e.Apellidos, e.Nombres;";
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
             list.Add(new Estudiante
             {
-                Id = r.GetInt32(0), UsuarioId = r.GetInt32(1), SedeId = r.GetInt32(2),
-                SedeNombre = r.GetString(3), Nombres = r.GetString(4), Apellidos = r.GetString(5),
-                CI = r.GetString(6), CodigoEstudiante = r.GetString(7), Carrera = r.GetString(8),
-                Semestre = r.GetInt32(9), Promedio = r.GetDecimal(10), Telefono = r.GetString(11)
+                Id = r.GetInt32(0),
+                UsuarioId = r.GetInt32(1),
+                SedeId = r.GetInt32(2),
+                SedeNombre = r.GetString(3),
+                Nombres = r.GetString(4),
+                Apellidos = r.GetString(5),
+                CI = r.GetString(6),
+                CodigoEstudiante = r.GetString(7),
+                Carrera = r.GetString(8),
+                Semestre = r.GetInt32(9),
+                Promedio = r.GetDecimal(10),
+                Telefono = r.GetString(11)
             });
         }
         return list;
@@ -653,15 +584,15 @@ public sealed class DatabaseManager
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            SELECT TOP 1
+            SELECT
                 u.Id, u.Username, u.PasswordHash, u.NombreCompleto, u.Correo,
                 u.RolId, r.Nombre AS RolNombre, u.SedeId, s.Nombre AS SedeNombre,
                 u.Activo, u.UltimoAcceso, e.Id AS EstudianteId, a.Id AS AdministrativoId
-            FROM dbo.Usuarios u
-            INNER JOIN dbo.Roles r ON r.Id = u.RolId
-            INNER JOIN dbo.Sedes s ON s.Id = u.SedeId
-            LEFT JOIN dbo.Estudiantes e ON e.UsuarioId = u.Id
-            LEFT JOIN dbo.Administrativos a ON a.UsuarioId = u.Id
+            FROM Usuarios u
+            INNER JOIN Roles r ON r.Id = u.RolId
+            INNER JOIN Sedes s ON s.Id = u.SedeId
+            LEFT JOIN Estudiantes e ON e.UsuarioId = u.Id
+            LEFT JOIN Administrativos a ON a.UsuarioId = u.Id
             WHERE LOWER(u.Username) = LOWER(@login) OR LOWER(u.Correo) = LOWER(@login);";
         cmd.Parameters.AddWithValue("@login", login.Trim());
 
@@ -690,7 +621,7 @@ public sealed class DatabaseManager
 
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE dbo.Usuarios SET UltimoAcceso = @f WHERE Id = @id;";
+        cmd.CommandText = "UPDATE Usuarios SET UltimoAcceso = @f WHERE Id = @id;";
         cmd.Parameters.AddWithValue("@f", DateTime.Now.ToString("dd/MM/yyyy HH:mm"));
         cmd.Parameters.AddWithValue("@id", usuarioId);
         cmd.ExecuteNonQuery();
@@ -709,11 +640,11 @@ public sealed class DatabaseManager
                 u.Id, u.Username, u.PasswordHash, u.NombreCompleto, u.Correo,
                 u.RolId, r.Nombre, u.SedeId, s.Nombre,
                 u.Activo, u.UltimoAcceso, e.Id, a.Id
-            FROM dbo.Usuarios u
-            INNER JOIN dbo.Roles r ON r.Id = u.RolId
-            INNER JOIN dbo.Sedes s ON s.Id = u.SedeId
-            LEFT JOIN dbo.Estudiantes e ON e.UsuarioId = u.Id
-            LEFT JOIN dbo.Administrativos a ON a.UsuarioId = u.Id
+            FROM Usuarios u
+            INNER JOIN Roles r ON r.Id = u.RolId
+            INNER JOIN Sedes s ON s.Id = u.SedeId
+            LEFT JOIN Estudiantes e ON e.UsuarioId = u.Id
+            LEFT JOIN Administrativos a ON a.UsuarioId = u.Id
             ORDER BY u.Id ASC;";
         using var r = cmd.ExecuteReader();
         while (r.Read()) list.Add(LeerUsuario(r));
@@ -751,11 +682,18 @@ public sealed class DatabaseManager
                 int eid = _local.Estudiantes.Count == 0 ? 1 : _local.Estudiantes.Max(x => x.Id) + 1;
                 _local.Estudiantes.Add(new Estudiante
                 {
-                    Id = eid, UsuarioId = newId, SedeId = nuevo.SedeId, SedeNombre = sedeNom,
-                    Nombres = nom, Apellidos = ape, CI = $"CI-{newId:D5}",
+                    Id = eid,
+                    UsuarioId = newId,
+                    SedeId = nuevo.SedeId,
+                    SedeNombre = sedeNom,
+                    Nombres = nom,
+                    Apellidos = ape,
+                    CI = $"CI-{newId:D5}",
                     CodigoEstudiante = $"EST-{DateTime.Now.Year}-{newId:D3}",
                     Carrera = string.IsNullOrWhiteSpace(carreraOpcional) ? "Ingeniería de Sistemas" : carreraOpcional,
-                    Semestre = 1, Promedio = 80m, Telefono = "70000000"
+                    Semestre = 1,
+                    Promedio = 80m,
+                    Telefono = "70000000"
                 });
                 nuevo.EstudianteId = eid;
             }
@@ -764,8 +702,13 @@ public sealed class DatabaseManager
                 int aid = _local.Administrativos.Count == 0 ? 1 : _local.Administrativos.Max(x => x.Id) + 1;
                 _local.Administrativos.Add(new Administrativo
                 {
-                    Id = aid, UsuarioId = newId, SedeId = nuevo.SedeId, SedeNombre = sedeNom,
-                    Nombres = nom, Apellidos = ape, CI = $"ADM-{newId:D5}",
+                    Id = aid,
+                    UsuarioId = newId,
+                    SedeId = nuevo.SedeId,
+                    SedeNombre = sedeNom,
+                    Nombres = nom,
+                    Apellidos = ape,
+                    CI = $"ADM-{newId:D5}",
                     Cargo = string.IsNullOrWhiteSpace(cargoOpcional) ? rolNom : cargoOpcional,
                     Telefono = "71000000"
                 });
@@ -785,9 +728,9 @@ public sealed class DatabaseManager
         {
             cmd.Transaction = tx;
             cmd.CommandText = @"
-                INSERT INTO dbo.Usuarios (Username, PasswordHash, NombreCompleto, Correo, RolId, SedeId, Activo, UltimoAcceso)
-                VALUES (@u, @p, @n, @c, @rid, @sid, @a, N'Sin accesos previos');
-                SELECT CAST(SCOPE_IDENTITY() AS INT);";
+                INSERT INTO Usuarios (Username, PasswordHash, NombreCompleto, Correo, RolId, SedeId, Activo, UltimoAcceso)
+                VALUES (@u, @p, @n, @c, @rid, @sid, @a, 'Sin accesos previos');
+                SELECT LAST_INSERT_ID();";
             cmd.Parameters.AddWithValue("@u", u.Username.Trim().ToLowerInvariant());
             cmd.Parameters.AddWithValue("@p", HashPassword(passwordPlano));
             cmd.Parameters.AddWithValue("@n", u.NombreCompleto.Trim());
@@ -808,8 +751,8 @@ public sealed class DatabaseManager
             using var cmdE = conn.CreateCommand();
             cmdE.Transaction = tx;
             cmdE.CommandText = @"
-                INSERT INTO dbo.Estudiantes (UsuarioId, SedeId, Nombres, Apellidos, CI, CodigoEstudiante, Carrera, Semestre, Promedio, Telefono)
-                VALUES (@uid, @sid, @nom, @ape, @ci, @cod, @car, 1, 80.00, N'70000000');";
+                INSERT INTO Estudiantes (UsuarioId, SedeId, Nombres, Apellidos, CI, CodigoEstudiante, Carrera, Semestre, Promedio, Telefono)
+                VALUES (@uid, @sid, @nom, @ape, @ci, @cod, @car, 1, 80.00, '70000000');";
             cmdE.Parameters.AddWithValue("@uid", newUserId);
             cmdE.Parameters.AddWithValue("@sid", u.SedeId);
             cmdE.Parameters.AddWithValue("@nom", nombres);
@@ -824,8 +767,8 @@ public sealed class DatabaseManager
             using var cmdA = conn.CreateCommand();
             cmdA.Transaction = tx;
             cmdA.CommandText = @"
-                INSERT INTO dbo.Administrativos (UsuarioId, SedeId, Nombres, Apellidos, CI, Cargo, Telefono)
-                VALUES (@uid, @sid, @nom, @ape, @ci, @cargo, N'71000000');";
+                INSERT INTO Administrativos (UsuarioId, SedeId, Nombres, Apellidos, CI, Cargo, Telefono)
+                VALUES (@uid, @sid, @nom, @ape, @ci, @cargo, '71000000');";
             cmdA.Parameters.AddWithValue("@uid", newUserId);
             cmdA.Parameters.AddWithValue("@sid", u.SedeId);
             cmdA.Parameters.AddWithValue("@nom", nombres);
@@ -864,8 +807,8 @@ public sealed class DatabaseManager
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = !string.IsNullOrWhiteSpace(nuevaPasswordPlano)
-            ? "UPDATE dbo.Usuarios SET Username=@u, PasswordHash=@p, NombreCompleto=@n, Correo=@c, RolId=@rid, SedeId=@sid, Activo=@a WHERE Id=@id;"
-            : "UPDATE dbo.Usuarios SET Username=@u, NombreCompleto=@n, Correo=@c, RolId=@rid, SedeId=@sid, Activo=@a WHERE Id=@id;";
+            ? "UPDATE Usuarios SET Username=@u, PasswordHash=@p, NombreCompleto=@n, Correo=@c, RolId=@rid, SedeId=@sid, Activo=@a WHERE Id=@id;"
+            : "UPDATE Usuarios SET Username=@u, NombreCompleto=@n, Correo=@c, RolId=@rid, SedeId=@sid, Activo=@a WHERE Id=@id;";
         if (!string.IsNullOrWhiteSpace(nuevaPasswordPlano))
             cmd.Parameters.AddWithValue("@p", HashPassword(nuevaPasswordPlano));
 
@@ -890,7 +833,7 @@ public sealed class DatabaseManager
 
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE dbo.Usuarios SET Activo = 0 WHERE Id = @id;";
+        cmd.CommandText = "UPDATE Usuarios SET Activo = 0 WHERE Id = @id;";
         cmd.Parameters.AddWithValue("@id", id);
         cmd.ExecuteNonQuery();
     }
@@ -909,25 +852,34 @@ public sealed class DatabaseManager
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             SELECT p.Id, p.Codigo, p.Nombre, p.Categoria, p.SedeId, s.Nombre,
-                   p.AdministrativoId, (a.Nombres + N' ' + a.Apellidos),
+                   p.AdministrativoId, CONCAT(a.Nombres, ' ', a.Apellidos),
                    p.FechaInicio, p.FechaFin, p.BeneficiariosMeta, p.BeneficiariosActuales,
                    p.PresupuestoBs, p.EjecutadoBs, p.Estado, p.Descripcion
-            FROM dbo.Proyectos p
-            INNER JOIN dbo.Sedes s ON s.Id = p.SedeId
-            INNER JOIN dbo.Administrativos a ON a.Id = p.AdministrativoId
+            FROM Proyectos p
+            INNER JOIN Sedes s ON s.Id = p.SedeId
+            INNER JOIN Administrativos a ON a.Id = p.AdministrativoId
             ORDER BY p.Id DESC;";
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
             list.Add(new Proyecto
             {
-                Id = r.GetInt32(0), Codigo = r.GetString(1), Nombre = r.GetString(2),
-                Categoria = r.GetString(3), SedeId = r.GetInt32(4), SedeNombre = r.GetString(5),
-                AdministrativoId = r.GetInt32(6), ResponsableNombre = r.GetString(7),
-                FechaInicio = r.GetDateTime(8), FechaFin = r.GetDateTime(9),
-                BeneficiariosMeta = r.GetInt32(10), BeneficiariosActuales = r.GetInt32(11),
-                PresupuestoBs = r.GetDecimal(12), EjecutadoBs = r.GetDecimal(13),
-                Estado = r.GetString(14), Descripcion = r.GetString(15)
+                Id = r.GetInt32(0),
+                Codigo = r.GetString(1),
+                Nombre = r.GetString(2),
+                Categoria = r.GetString(3),
+                SedeId = r.GetInt32(4),
+                SedeNombre = r.GetString(5),
+                AdministrativoId = r.GetInt32(6),
+                ResponsableNombre = r.GetString(7),
+                FechaInicio = r.GetDateTime(8),
+                FechaFin = r.GetDateTime(9),
+                BeneficiariosMeta = r.GetInt32(10),
+                BeneficiariosActuales = r.GetInt32(11),
+                PresupuestoBs = r.GetDecimal(12),
+                EjecutadoBs = r.GetDecimal(13),
+                Estado = r.GetString(14),
+                Descripcion = r.GetString(15)
             });
         }
         return list;
@@ -951,16 +903,16 @@ public sealed class DatabaseManager
 
         using var conn = OpenConnection();
         using var cCmd = conn.CreateCommand();
-        cCmd.CommandText = "SELECT ISNULL(MAX(Id), 0) + 1 FROM dbo.Proyectos;";
+        cCmd.CommandText = "SELECT IFNULL(MAX(Id), 0) + 1 FROM Proyectos;";
         string codigo = $"PRJ-{DateTime.Now.Year}-{Convert.ToInt32(cCmd.ExecuteScalar()):D2}";
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            INSERT INTO dbo.Proyectos
+            INSERT INTO Proyectos
             (Codigo, Nombre, Categoria, SedeId, AdministrativoId, FechaInicio, FechaFin, BeneficiariosMeta, BeneficiariosActuales, PresupuestoBs, EjecutadoBs, Estado, Descripcion)
             VALUES
             (@cod, @nom, @cat, @sid, @aid, @fi, @ff, @bm, @ba, @pb, @eb, @est, @desc);
-            SELECT CAST(SCOPE_IDENTITY() AS INT);";
+            SELECT LAST_INSERT_ID();";
         cmd.Parameters.AddWithValue("@cod", codigo);
         cmd.Parameters.AddWithValue("@nom", p.Nombre.Trim());
         cmd.Parameters.AddWithValue("@cat", p.Categoria);
@@ -1006,7 +958,7 @@ public sealed class DatabaseManager
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            UPDATE dbo.Proyectos SET
+            UPDATE Proyectos SET
                 Nombre=@nom, Categoria=@cat, SedeId=@sid, AdministrativoId=@aid,
                 FechaInicio=@fi, FechaFin=@ff, BeneficiariosMeta=@bm, BeneficiariosActuales=@ba,
                 PresupuestoBs=@pb, EjecutadoBs=@eb, Estado=@est, Descripcion=@desc
@@ -1047,13 +999,13 @@ public sealed class DatabaseManager
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             SELECT b.Id, b.Codigo, b.ProyectoId, p.Nombre, b.EstudianteId,
-                   (e.Nombres + N' ' + e.Apellidos), e.CodigoEstudiante,
-                   b.AdministrativoId, ISNULL(a.Nombres + N' ' + a.Apellidos, N'Pendiente de revisión'),
+                   CONCAT(e.Nombres, ' ', e.Apellidos), e.CodigoEstudiante,
+                   b.AdministrativoId, IFNULL(CONCAT(a.Nombres, ' ', a.Apellidos), 'Pendiente de revisión'),
                    b.PorcentajeBeca, b.MontoAsignadoBs, b.FechaSolicitud, b.Estado, b.Observacion
-            FROM dbo.BecasOtorgadas b
-            INNER JOIN dbo.Proyectos p ON p.Id = b.ProyectoId
-            INNER JOIN dbo.Estudiantes e ON e.Id = b.EstudianteId
-            LEFT JOIN dbo.Administrativos a ON a.Id = b.AdministrativoId
+            FROM BecasOtorgadas b
+            INNER JOIN Proyectos p ON p.Id = b.ProyectoId
+            INNER JOIN Estudiantes e ON e.Id = b.EstudianteId
+            LEFT JOIN Administrativos a ON a.Id = b.AdministrativoId
             WHERE (@estId IS NULL OR b.EstudianteId = @estId)
             ORDER BY b.FechaSolicitud DESC, b.Id DESC;";
         cmd.Parameters.AddWithValue("@estId", filtrarEstudianteId.HasValue ? filtrarEstudianteId.Value : DBNull.Value);
@@ -1063,13 +1015,20 @@ public sealed class DatabaseManager
         {
             list.Add(new BecaOtorgada
             {
-                Id = r.GetInt32(0), Codigo = r.GetString(1), ProyectoId = r.GetInt32(2),
-                ProyectoNombre = r.GetString(3), EstudianteId = r.GetInt32(4),
-                EstudianteNombre = r.GetString(5), CodigoEstudiante = r.GetString(6),
+                Id = r.GetInt32(0),
+                Codigo = r.GetString(1),
+                ProyectoId = r.GetInt32(2),
+                ProyectoNombre = r.GetString(3),
+                EstudianteId = r.GetInt32(4),
+                EstudianteNombre = r.GetString(5),
+                CodigoEstudiante = r.GetString(6),
                 AdministrativoId = r.IsDBNull(7) ? null : r.GetInt32(7),
-                EvaluadorNombre = r.GetString(8), PorcentajeBeca = r.GetInt32(9),
-                MontoAsignadoBs = r.GetDecimal(10), FechaSolicitud = r.GetDateTime(11),
-                Estado = r.GetString(12), Observacion = r.GetString(13)
+                EvaluadorNombre = r.GetString(8),
+                PorcentajeBeca = r.GetInt32(9),
+                MontoAsignadoBs = r.GetDecimal(10),
+                FechaSolicitud = r.GetDateTime(11),
+                Estado = r.GetString(12),
+                Observacion = r.GetString(13)
             });
         }
         return list;
@@ -1105,14 +1064,14 @@ public sealed class DatabaseManager
 
         using var conn = OpenConnection();
         using var cCmd = conn.CreateCommand();
-        cCmd.CommandText = "SELECT ISNULL(MAX(Id), 0) + 1 FROM dbo.BecasOtorgadas;";
+        cCmd.CommandText = "SELECT IFNULL(MAX(Id), 0) + 1 FROM BecasOtorgadas;";
         string codigo = $"BEC-{DateTime.Now.Year}-{Convert.ToInt32(cCmd.ExecuteScalar()):D3}";
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            INSERT INTO dbo.BecasOtorgadas (Codigo, ProyectoId, EstudianteId, PorcentajeBeca, MontoAsignadoBs, Estado, Observacion)
-            VALUES (@cod, @pid, @eid, @pct, @monto, N'Pendiente', @obs);
-            SELECT CAST(SCOPE_IDENTITY() AS INT);";
+            INSERT INTO BecasOtorgadas (Codigo, ProyectoId, EstudianteId, PorcentajeBeca, MontoAsignadoBs, Estado, Observacion)
+            VALUES (@cod, @pid, @eid, @pct, @monto, 'Pendiente', @obs);
+            SELECT LAST_INSERT_ID();";
         cmd.Parameters.AddWithValue("@cod", codigo);
         cmd.Parameters.AddWithValue("@pid", proyectoId);
         cmd.Parameters.AddWithValue("@eid", estudianteId);
@@ -1141,7 +1100,7 @@ public sealed class DatabaseManager
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            UPDATE dbo.BecasOtorgadas
+            UPDATE BecasOtorgadas
             SET Estado = @est, AdministrativoId = @aid, Observacion = @obs
             WHERE Id = @id;";
         cmd.Parameters.AddWithValue("@est", nuevoEstado);
@@ -1165,25 +1124,33 @@ public sealed class DatabaseManager
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             SELECT act.Id, act.Codigo, act.ProyectoId, p.Nombre, p.Categoria,
-                   act.SedeId, s.Nombre, act.AdministrativoId, (a.Nombres + N' ' + a.Apellidos),
+                   act.SedeId, s.Nombre, act.AdministrativoId, CONCAT(a.Nombres, ' ', a.Apellidos),
                    act.Titulo, act.Beneficiarios, act.Fecha, act.Estado, act.EsEventoDelMes, act.Descripcion
-            FROM dbo.Actividades act
-            INNER JOIN dbo.Proyectos p ON p.Id = act.ProyectoId
-            INNER JOIN dbo.Sedes s ON s.Id = act.SedeId
-            INNER JOIN dbo.Administrativos a ON a.Id = act.AdministrativoId
+            FROM Actividades act
+            INNER JOIN Proyectos p ON p.Id = act.ProyectoId
+            INNER JOIN Sedes s ON s.Id = act.SedeId
+            INNER JOIN Administrativos a ON a.Id = act.AdministrativoId
             ORDER BY act.Fecha DESC, act.Id DESC;";
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
             list.Add(new ActividadRegistro
             {
-                Id = r.GetInt32(0), Codigo = r.GetString(1), ProyectoId = r.GetInt32(2),
-                ProyectoNombre = r.GetString(3), Categoria = r.GetString(4),
-                SedeId = r.GetInt32(5), SedeNombre = r.GetString(6),
-                AdministrativoId = r.GetInt32(7), ResponsableNombre = r.GetString(8),
-                Titulo = r.GetString(9), Beneficiarios = r.GetInt32(10),
-                Fecha = r.GetDateTime(11), Estado = r.GetString(12),
-                EsEventoDelMes = r.GetBoolean(13), Descripcion = r.GetString(14)
+                Id = r.GetInt32(0),
+                Codigo = r.GetString(1),
+                ProyectoId = r.GetInt32(2),
+                ProyectoNombre = r.GetString(3),
+                Categoria = r.GetString(4),
+                SedeId = r.GetInt32(5),
+                SedeNombre = r.GetString(6),
+                AdministrativoId = r.GetInt32(7),
+                ResponsableNombre = r.GetString(8),
+                Titulo = r.GetString(9),
+                Beneficiarios = r.GetInt32(10),
+                Fecha = r.GetDateTime(11),
+                Estado = r.GetString(12),
+                EsEventoDelMes = r.GetBoolean(13),
+                Descripcion = r.GetString(14)
             });
         }
         return list;
@@ -1210,16 +1177,16 @@ public sealed class DatabaseManager
 
         using var conn = OpenConnection();
         using var cCmd = conn.CreateCommand();
-        cCmd.CommandText = "SELECT ISNULL(MAX(Id), 0) + 1 FROM dbo.Actividades;";
+        cCmd.CommandText = "SELECT IFNULL(MAX(Id), 0) + 1 FROM Actividades;";
         string codigo = Convert.ToInt32(cCmd.ExecuteScalar()).ToString("D3");
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            INSERT INTO dbo.Actividades
+            INSERT INTO Actividades
             (Codigo, ProyectoId, SedeId, AdministrativoId, Titulo, Beneficiarios, Fecha, Estado, EsEventoDelMes, Descripcion)
             VALUES
             (@cod, @pid, @sid, @aid, @tit, @ben, @fec, @est, @evt, @desc);
-            SELECT CAST(SCOPE_IDENTITY() AS INT);";
+            SELECT LAST_INSERT_ID();";
         cmd.Parameters.AddWithValue("@cod", codigo);
         cmd.Parameters.AddWithValue("@pid", act.ProyectoId);
         cmd.Parameters.AddWithValue("@sid", act.SedeId);
@@ -1262,7 +1229,7 @@ public sealed class DatabaseManager
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            UPDATE dbo.Actividades SET
+            UPDATE Actividades SET
                 ProyectoId=@pid, SedeId=@sid, AdministrativoId=@aid, Titulo=@tit,
                 Beneficiarios=@ben, Fecha=@fec, Estado=@est, EsEventoDelMes=@evt, Descripcion=@desc
             WHERE Id=@id;";
@@ -1290,7 +1257,7 @@ public sealed class DatabaseManager
 
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM dbo.Actividades WHERE Id = @id;";
+        cmd.CommandText = "DELETE FROM Actividades WHERE Id = @id;";
         cmd.Parameters.AddWithValue("@id", id);
         cmd.ExecuteNonQuery();
     }
@@ -1305,22 +1272,28 @@ public sealed class DatabaseManager
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             SELECT m.Id, m.NumeroComprobante, m.ProyectoId, p.Nombre, m.BecaId,
-                   m.AdministrativoId, (a.Nombres + N' ' + a.Apellidos),
+                   m.AdministrativoId, CONCAT(a.Nombres, ' ', a.Apellidos),
                    m.Tipo, m.Concepto, m.MontoBs, m.FechaMovimiento
-            FROM dbo.MovimientosFinancieros m
-            INNER JOIN dbo.Proyectos p ON p.Id = m.ProyectoId
-            INNER JOIN dbo.Administrativos a ON a.Id = m.AdministrativoId
+            FROM MovimientosFinancieros m
+            INNER JOIN Proyectos p ON p.Id = m.ProyectoId
+            INNER JOIN Administrativos a ON a.Id = m.AdministrativoId
             ORDER BY m.FechaMovimiento DESC, m.Id DESC;";
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
             list.Add(new MovimientoFinanciero
             {
-                Id = r.GetInt32(0), NumeroComprobante = r.GetString(1), ProyectoId = r.GetInt32(2),
-                ProyectoNombre = r.GetString(3), BecaId = r.IsDBNull(4) ? null : r.GetInt32(4),
-                AdministrativoId = r.GetInt32(5), ResponsableNombre = r.GetString(6),
-                Tipo = r.GetString(7), Concepto = r.GetString(8),
-                MontoBs = r.GetDecimal(9), FechaMovimiento = r.GetDateTime(10)
+                Id = r.GetInt32(0),
+                NumeroComprobante = r.GetString(1),
+                ProyectoId = r.GetInt32(2),
+                ProyectoNombre = r.GetString(3),
+                BecaId = r.IsDBNull(4) ? null : r.GetInt32(4),
+                AdministrativoId = r.GetInt32(5),
+                ResponsableNombre = r.GetString(6),
+                Tipo = r.GetString(7),
+                Concepto = r.GetString(8),
+                MontoBs = r.GetDecimal(9),
+                FechaMovimiento = r.GetDateTime(10)
             });
         }
         return list;
@@ -1351,7 +1324,7 @@ public sealed class DatabaseManager
 
         using var cCmd = conn.CreateCommand();
         cCmd.Transaction = tx;
-        cCmd.CommandText = "SELECT ISNULL(MAX(Id), 0) + 1 FROM dbo.MovimientosFinancieros;";
+        cCmd.CommandText = "SELECT IFNULL(MAX(Id), 0) + 1 FROM MovimientosFinancieros;";
         string comp = $"COMP-{DateTime.Now.Year}-{Convert.ToInt32(cCmd.ExecuteScalar()):D3}";
 
         int id;
@@ -1359,9 +1332,9 @@ public sealed class DatabaseManager
         {
             cmd.Transaction = tx;
             cmd.CommandText = @"
-                INSERT INTO dbo.MovimientosFinancieros (NumeroComprobante, ProyectoId, BecaId, AdministrativoId, Tipo, Concepto, MontoBs, FechaMovimiento)
+                INSERT INTO MovimientosFinancieros (NumeroComprobante, ProyectoId, BecaId, AdministrativoId, Tipo, Concepto, MontoBs, FechaMovimiento)
                 VALUES (@comp, @pid, @bid, @aid, @tipo, @con, @monto, @fec);
-                SELECT CAST(SCOPE_IDENTITY() AS INT);";
+                SELECT LAST_INSERT_ID();";
             cmd.Parameters.AddWithValue("@comp", comp);
             cmd.Parameters.AddWithValue("@pid", mov.ProyectoId);
             cmd.Parameters.AddWithValue("@bid", mov.BecaId.HasValue ? mov.BecaId.Value : DBNull.Value);
@@ -1377,7 +1350,7 @@ public sealed class DatabaseManager
         {
             using var upd = conn.CreateCommand();
             upd.Transaction = tx;
-            upd.CommandText = "UPDATE dbo.Proyectos SET EjecutadoBs = EjecutadoBs + @m WHERE Id = @pid;";
+            upd.CommandText = "UPDATE Proyectos SET EjecutadoBs = EjecutadoBs + @m WHERE Id = @pid;";
             upd.Parameters.AddWithValue("@m", mov.MontoBs);
             upd.Parameters.AddWithValue("@pid", mov.ProyectoId);
             upd.ExecuteNonQuery();
@@ -1414,10 +1387,10 @@ public sealed class DatabaseManager
             cmd.CommandText = @"
                 SELECT
                     COUNT(*),
-                    ISNULL(SUM(CASE WHEN Estado = N'Activo' THEN 1 ELSE 0 END), 0),
-                    ISNULL(SUM(PresupuestoBs), 0),
-                    ISNULL(SUM(EjecutadoBs), 0)
-                FROM dbo.Proyectos;";
+                    IFNULL(SUM(CASE WHEN Estado = 'Activo' THEN 1 ELSE 0 END), 0),
+                    IFNULL(SUM(PresupuestoBs), 0),
+                    IFNULL(SUM(EjecutadoBs), 0)
+                FROM Proyectos;";
             using var r = cmd.ExecuteReader();
             if (r.Read())
             {
@@ -1432,12 +1405,12 @@ public sealed class DatabaseManager
         {
             cmd2.CommandText = @"
                 SELECT
-                    (SELECT COUNT(*) FROM dbo.Estudiantes),
-                    (SELECT COUNT(*) FROM dbo.BecasOtorgadas WHERE Estado = N'Aprobada'),
-                    (SELECT COUNT(*) FROM dbo.BecasOtorgadas WHERE Estado = N'Pendiente'),
-                    (SELECT COUNT(*) FROM dbo.Actividades WHERE EsEventoDelMes = 1),
-                    (SELECT ISNULL(SUM(MontoBs), 0) FROM dbo.MovimientosFinancieros WHERE Tipo = N'Ingreso'),
-                    (SELECT ISNULL(SUM(MontoBs), 0) FROM dbo.MovimientosFinancieros WHERE Tipo = N'Egreso');";
+                    (SELECT COUNT(*) FROM Estudiantes),
+                    (SELECT COUNT(*) FROM BecasOtorgadas WHERE Estado = 'Aprobada'),
+                    (SELECT COUNT(*) FROM BecasOtorgadas WHERE Estado = 'Pendiente'),
+                    (SELECT COUNT(*) FROM Actividades WHERE EsEventoDelMes = 1),
+                    (SELECT IFNULL(SUM(MontoBs), 0) FROM MovimientosFinancieros WHERE Tipo = 'Ingreso'),
+                    (SELECT IFNULL(SUM(MontoBs), 0) FROM MovimientosFinancieros WHERE Tipo = 'Egreso');";
             using var r = cmd2.ExecuteReader();
             if (r.Read())
             {
@@ -1457,18 +1430,24 @@ public sealed class DatabaseManager
     // HELPERS PRIVADOS
     // ------------------------------------------------------------------------
 
-    private static Usuario LeerUsuario(SqlDataReader r) => new()
+    private static Usuario LeerUsuario(MySqlDataReader r) => new()
     {
-        Id = r.GetInt32(0), Username = r.GetString(1), PasswordHash = r.GetString(2),
-        NombreCompleto = r.GetString(3), Correo = r.GetString(4),
-        RolId = r.GetInt32(5), RolNombre = r.GetString(6),
-        SedeId = r.GetInt32(7), SedeNombre = r.GetString(8),
-        Activo = r.GetBoolean(9), UltimoAcceso = r.GetString(10),
+        Id = r.GetInt32(0),
+        Username = r.GetString(1),
+        PasswordHash = r.GetString(2),
+        NombreCompleto = r.GetString(3),
+        Correo = r.GetString(4),
+        RolId = r.GetInt32(5),
+        RolNombre = r.GetString(6),
+        SedeId = r.GetInt32(7),
+        SedeNombre = r.GetString(8),
+        Activo = r.GetBoolean(9),
+        UltimoAcceso = r.GetString(10),
         EstudianteId = r.IsDBNull(11) ? null : r.GetInt32(11),
         AdministrativoId = r.IsDBNull(12) ? null : r.GetInt32(12)
     };
 
-    private static int ContarFilas(SqlConnection conn, SqlTransaction tx, string tabla)
+    private static int ContarFilas(MySqlConnection conn, MySqlTransaction tx, string tabla)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -1476,7 +1455,7 @@ public sealed class DatabaseManager
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    private static void Exec(SqlConnection conn, SqlTransaction tx, string sql)
+    private static void Exec(MySqlConnection conn, MySqlTransaction tx, string sql)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -1484,7 +1463,7 @@ public sealed class DatabaseManager
         cmd.ExecuteNonQuery();
     }
 
-    private static int ObtenerIdPorNombre(SqlConnection conn, SqlTransaction tx, string tabla, string nombre)
+    private static int ObtenerIdPorNombre(MySqlConnection conn, MySqlTransaction tx, string tabla, string nombre)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -1493,14 +1472,14 @@ public sealed class DatabaseManager
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    private static int InsertarUsuarioSeed(SqlConnection conn, SqlTransaction tx, string u, string pass, string nom, string correo, int rolId, int sedeId)
+    private static int InsertarUsuarioSeed(MySqlConnection conn, MySqlTransaction tx, string u, string pass, string nom, string correo, int rolId, int sedeId)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"
-            INSERT INTO dbo.Usuarios (Username, PasswordHash, NombreCompleto, Correo, RolId, SedeId, Activo, UltimoAcceso)
-            VALUES (@u, @p, @n, @c, @rid, @sid, 1, N'25/11/2026 08:00');
-            SELECT CAST(SCOPE_IDENTITY() AS INT);";
+            INSERT INTO Usuarios (Username, PasswordHash, NombreCompleto, Correo, RolId, SedeId, Activo, UltimoAcceso)
+            VALUES (@u, @p, @n, @c, @rid, @sid, 1, '25/11/2026 08:00');
+            SELECT LAST_INSERT_ID();";
         cmd.Parameters.AddWithValue("@u", u);
         cmd.Parameters.AddWithValue("@p", HashPassword(pass));
         cmd.Parameters.AddWithValue("@n", nom);
@@ -1510,14 +1489,14 @@ public sealed class DatabaseManager
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    private static int InsertarAdminSeed(SqlConnection conn, SqlTransaction tx, int uid, int sid, string nom, string ape, string ci, string cargo, string tel)
+    private static int InsertarAdminSeed(MySqlConnection conn, MySqlTransaction tx, int uid, int sid, string nom, string ape, string ci, string cargo, string tel)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"
-            INSERT INTO dbo.Administrativos (UsuarioId, SedeId, Nombres, Apellidos, CI, Cargo, Telefono)
+            INSERT INTO Administrativos (UsuarioId, SedeId, Nombres, Apellidos, CI, Cargo, Telefono)
             VALUES (@uid, @sid, @nom, @ape, @ci, @car, @tel);
-            SELECT CAST(SCOPE_IDENTITY() AS INT);";
+            SELECT LAST_INSERT_ID();";
         cmd.Parameters.AddWithValue("@uid", uid);
         cmd.Parameters.AddWithValue("@sid", sid);
         cmd.Parameters.AddWithValue("@nom", nom);
@@ -1528,14 +1507,14 @@ public sealed class DatabaseManager
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    private static int InsertarEstudianteSeed(SqlConnection conn, SqlTransaction tx, int uid, int sid, string nom, string ape, string ci, string cod, string car, int sem, decimal prom, string tel)
+    private static int InsertarEstudianteSeed(MySqlConnection conn, MySqlTransaction tx, int uid, int sid, string nom, string ape, string ci, string cod, string car, int sem, decimal prom, string tel)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"
-            INSERT INTO dbo.Estudiantes (UsuarioId, SedeId, Nombres, Apellidos, CI, CodigoEstudiante, Carrera, Semestre, Promedio, Telefono)
+            INSERT INTO Estudiantes (UsuarioId, SedeId, Nombres, Apellidos, CI, CodigoEstudiante, Carrera, Semestre, Promedio, Telefono)
             VALUES (@uid, @sid, @nom, @ape, @ci, @cod, @car, @sem, @prom, @tel);
-            SELECT CAST(SCOPE_IDENTITY() AS INT);";
+            SELECT LAST_INSERT_ID();";
         cmd.Parameters.AddWithValue("@uid", uid);
         cmd.Parameters.AddWithValue("@sid", sid);
         cmd.Parameters.AddWithValue("@nom", nom);
@@ -1549,14 +1528,14 @@ public sealed class DatabaseManager
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    private static int InsertarProyectoSeed(SqlConnection conn, SqlTransaction tx, string cod, string nom, string cat, int sid, int aid, DateTime fi, DateTime ff, int meta, int act, decimal pres, decimal ejec, string est, string desc)
+    private static int InsertarProyectoSeed(MySqlConnection conn, MySqlTransaction tx, string cod, string nom, string cat, int sid, int aid, DateTime fi, DateTime ff, int meta, int act, decimal pres, decimal ejec, string est, string desc)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"
-            INSERT INTO dbo.Proyectos (Codigo, Nombre, Categoria, SedeId, AdministrativoId, FechaInicio, FechaFin, BeneficiariosMeta, BeneficiariosActuales, PresupuestoBs, EjecutadoBs, Estado, Descripcion)
+            INSERT INTO Proyectos (Codigo, Nombre, Categoria, SedeId, AdministrativoId, FechaInicio, FechaFin, BeneficiariosMeta, BeneficiariosActuales, PresupuestoBs, EjecutadoBs, Estado, Descripcion)
             VALUES (@cod, @nom, @cat, @sid, @aid, @fi, @ff, @bm, @ba, @pb, @eb, @est, @desc);
-            SELECT CAST(SCOPE_IDENTITY() AS INT);";
+            SELECT LAST_INSERT_ID();";
         cmd.Parameters.AddWithValue("@cod", cod);
         cmd.Parameters.AddWithValue("@nom", nom);
         cmd.Parameters.AddWithValue("@cat", cat);
@@ -1573,14 +1552,14 @@ public sealed class DatabaseManager
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    private static int InsertarBecaSeed(SqlConnection conn, SqlTransaction tx, string cod, int pid, int eid, int? aid, int pct, decimal monto, DateTime fecha, string est, string obs)
+    private static int InsertarBecaSeed(MySqlConnection conn, MySqlTransaction tx, string cod, int pid, int eid, int? aid, int pct, decimal monto, DateTime fecha, string est, string obs)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"
-            INSERT INTO dbo.BecasOtorgadas (Codigo, ProyectoId, EstudianteId, AdministrativoId, PorcentajeBeca, MontoAsignadoBs, FechaSolicitud, Estado, Observacion)
+            INSERT INTO BecasOtorgadas (Codigo, ProyectoId, EstudianteId, AdministrativoId, PorcentajeBeca, MontoAsignadoBs, FechaSolicitud, Estado, Observacion)
             VALUES (@cod, @pid, @eid, @aid, @pct, @monto, @fec, @est, @obs);
-            SELECT CAST(SCOPE_IDENTITY() AS INT);";
+            SELECT LAST_INSERT_ID();";
         cmd.Parameters.AddWithValue("@cod", cod);
         cmd.Parameters.AddWithValue("@pid", pid);
         cmd.Parameters.AddWithValue("@eid", eid);
@@ -1593,12 +1572,12 @@ public sealed class DatabaseManager
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    private static void InsertarActividadSeed(SqlConnection conn, SqlTransaction tx, string cod, int pid, int sid, int aid, string tit, int ben, DateTime fecha, string est, bool evt, string desc)
+    private static void InsertarActividadSeed(MySqlConnection conn, MySqlTransaction tx, string cod, int pid, int sid, int aid, string tit, int ben, DateTime fecha, string est, bool evt, string desc)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"
-            INSERT INTO dbo.Actividades (Codigo, ProyectoId, SedeId, AdministrativoId, Titulo, Beneficiarios, Fecha, Estado, EsEventoDelMes, Descripcion)
+            INSERT INTO Actividades (Codigo, ProyectoId, SedeId, AdministrativoId, Titulo, Beneficiarios, Fecha, Estado, EsEventoDelMes, Descripcion)
             VALUES (@cod, @pid, @sid, @aid, @tit, @ben, @fec, @est, @evt, @desc);";
         cmd.Parameters.AddWithValue("@cod", cod);
         cmd.Parameters.AddWithValue("@pid", pid);
@@ -1613,12 +1592,12 @@ public sealed class DatabaseManager
         cmd.ExecuteNonQuery();
     }
 
-    private static void InsertarFinanzaSeed(SqlConnection conn, SqlTransaction tx, string comp, int pid, int? bid, int aid, string tipo, string con, decimal monto, DateTime fecha)
+    private static void InsertarFinanzaSeed(MySqlConnection conn, MySqlTransaction tx, string comp, int pid, int? bid, int aid, string tipo, string con, decimal monto, DateTime fecha)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"
-            INSERT INTO dbo.MovimientosFinancieros (NumeroComprobante, ProyectoId, BecaId, AdministrativoId, Tipo, Concepto, MontoBs, FechaMovimiento)
+            INSERT INTO MovimientosFinancieros (NumeroComprobante, ProyectoId, BecaId, AdministrativoId, Tipo, Concepto, MontoBs, FechaMovimiento)
             VALUES (@comp, @pid, @bid, @aid, @tipo, @con, @monto, @fec);";
         cmd.Parameters.AddWithValue("@comp", comp);
         cmd.Parameters.AddWithValue("@pid", pid);
@@ -1632,7 +1611,7 @@ public sealed class DatabaseManager
     }
 
     // ------------------------------------------------------------------------
-    // 8. MOTOR LOCAL PERSISTENTE (10 TABLAS EN JSON CUANDO NO HAY SQL SERVER)
+    // 8. MOTOR LOCAL PERSISTENTE (10 TABLAS EN JSON CUANDO NO HAY MYSQL)
     // ------------------------------------------------------------------------
 
     private void GuardarLocal()
